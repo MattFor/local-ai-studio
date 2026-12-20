@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""app-text APP: print the text inside a running program's windows, read through the accessibility tree (AT-SPI)
+without a screenshot and without focusing or un-minimizing anything: a browser's address and page text, a terminal's
+contents, dialogs, forms, buttons, lists. APP matches part of a program's name or of a window title.
+Electron apps (Discord, VS Code, Slack) build no tree unless a screen reader runs, so only their titles show."""
+
+import sys
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi  # noqa: E402
+
+# Menus and tooltips exist even while closed; listing them buries the content.
+SKIP = {"menu", "menu item", "menu bar", "popup menu", "tool tip", "separator", "check menu item", "radio menu item"}
+# Containers carry no text of their own; their children are printed instead.
+CONTAINERS = {"filler", "panel", "section", "grouping", "redundant object", "unknown", "invalid", "scroll pane"}
+# Roles worth naming because the role says what the text is (a button, a field, a link).
+LABELLED = {
+	"push button",
+	"button",
+	"toggle button",
+	"entry",
+	"password text",
+	"link",
+	"check box",
+	"radio button",
+	"combo box",
+	"page tab",
+	"heading",
+	"list item",
+	"spin button",
+	"slider",
+	"image",
+	"frame",
+	"dialog",
+	"alert",
+}
+MAX_NODES = 15000
+MAX_CHARS = 24000
+TEXT_PER_NODE = 8000
+
+
+def text_of(node, role):
+	if node.get_text_iface() is None:
+		return ""
+	count = Atspi.Text.get_character_count(node)
+	if count <= 0:
+		return ""
+	# Terminals keep their newest output at the end.
+	start = max(0, count - TEXT_PER_NODE) if role == "terminal" else 0
+	# U+FFFC marks where an embedded child (an image, a link) sits; the child is printed on its own.
+	return Atspi.Text.get_text(node, start, min(count, start + TEXT_PER_NODE)).replace("\ufffc", "").strip()
+
+
+def walk(node, depth, out, seen, shown):
+	if seen[0] >= MAX_NODES:
+		return
+	seen[0] += 1
+	try:
+		role = node.get_role_name()
+		if role in SKIP:
+			return
+		if not node.get_state_set().contains(shown) and role != "frame":
+			return
+		name = (node.get_name() or "").strip()
+		text = text_of(node, role)
+		if text and name and text not in name and name not in text:
+			# A field's label and what is in it, like an address bar's "enter address" and the URL.
+			value = f"{name} = {text}" if role in LABELLED else text
+		else:
+			value = text if len(text) >= len(name) else name
+		if value and role not in CONTAINERS:
+			indent = " " * min(depth, 10)
+			label = f"{role}: " if role in LABELLED else ""
+			if role == "password text":
+				value = "(hidden)"
+			# A row's text usually repeats as its link, its buttons and its labels; print each piece once.
+			if len(value) < 4 or not any(value in recent or recent in value for recent in out[-8:]):
+				lines = value.splitlines() or [value]
+				out.append(f"{indent}{label}{lines[0]}")
+				out.extend(f"{indent}{line}" for line in lines[1:] if line.strip())
+		for i in range(node.get_child_count()):
+			child = node.get_child_at_index(i)
+			if child is not None:
+				walk(child, depth + 1, out, seen, shown)
+	except Exception:
+		# Apps close windows and drop nodes while they are being read.
+		return
+
+
+def main():
+	if len(sys.argv) != 2 or not sys.argv[1].strip():
+		print("Usage: app-text APP", file=sys.stderr)
+		return 2
+	want = sys.argv[1].strip().lower()
+	desktop = Atspi.get_desktop(0)
+	frames, available = [], []
+	for i in range(desktop.get_child_count()):
+		app = desktop.get_child_at_index(i)
+		if app is None:
+			continue
+		app_name = app.get_name() or "?"
+		for j in range(app.get_child_count()):
+			frame = app.get_child_at_index(j)
+			title = (frame.get_name() or "").strip() if frame is not None else ""
+			if not title:
+				continue
+			available.append(f"{app_name}: {title}")
+			if want in app_name.lower() or want in title.lower():
+				frames.append((app_name, title, frame))
+	if not frames:
+		print(f"No window of a program matching '{sys.argv[1]}'. Programs with windows:")
+		print("\n".join(sorted(set(available))) or "(none)")
+		return 1
+	out, seen = [], [0]
+	for app_name, title, frame in frames:
+		out.append(f"== {app_name}: {title} ==")
+		before = len(out)
+		# On screen, only what shows (not background tabs); minimized, everything the app would show.
+		on_screen = frame.get_state_set().contains(Atspi.StateType.SHOWING)
+		walk(frame, 0, out, seen, Atspi.StateType.SHOWING if on_screen else Atspi.StateType.VISIBLE)
+		if len(out) == before + 1:
+			out.append("(no text exposed: this program builds no accessibility tree, so use a screenshot)")
+	text = "\n".join(out)
+	if len(text) > MAX_CHARS:
+		text = text[:MAX_CHARS] + "\n(cut off here)"
+	print(text)
+	return 0
+
+
+if __name__ == "__main__":
+	sys.exit(main())

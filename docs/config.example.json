@@ -1,0 +1,17 @@
+{
+  "data_dir": "~/.local/share/local-ai-studio",
+  "ollama_url": "http://127.0.0.1:11434",
+  "search_url": "http://127.0.0.1:8080",
+  "fast_model": "qwen2.5:7b",
+  "deep_model": "qwen2.5:32b",
+  "peer": "alice@workstation",
+  "peer_transport": "ssh",
+  "remotes": [{ "name": "workstation", "target": "alice@workstation" }],
+  "remote_hosts": [
+    {
+      "name": "server",
+      "description": "build host",
+      "command": ["ssh", "-o", "BatchMode=yes", "alice@server"]
+    }
+  ]
+}

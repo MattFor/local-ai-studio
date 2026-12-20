@@ -1,0 +1,761 @@
+#!/usr/bin/env bash
+# ai-cli: every `ai` subcommand (services, models, agents, remote machines). `ai` with no arguments opens ai-hub.
+
+LAS_CFG_OLLAMA_URL='http://127.0.0.1:11434'
+LAS_CFG_OLLAMA_PORT='11434'
+LAS_CFG_DEFAULT_MODEL=''
+LAS_CFG_CTX='131072'
+LAS_CFG_COMPOSE_FILE=''
+LAS_CFG_COMPOSE_SERVICES=''
+LAS_CFG_WEBAPP_NAME=''
+LAS_CFG_WEBAPP_URL=''
+LAS_CFG_WEBAPP_PORT=''
+LAS_CFG_WEBAPP_HEALTH=''
+LAS_CFG_WEBAPP_DIR=''
+LAS_CFG_WEBAPP_LOG=''
+LAS_CFG_WEBAPP_MATCH=''
+LAS_CFG_WEBAPP_CMD=()
+
+if command -v ai-hub >/dev/null 2>&1 && ai-hub --help 2>/dev/null | grep -q 'config-env'; then
+    _las_cfg=$(ai-hub config-env 2>/dev/null || true)
+    [ -n "$_las_cfg" ] && eval "$_las_cfg"
+    unset _las_cfg
+fi
+
+: "${AI_MODEL:=$LAS_CFG_DEFAULT_MODEL}"
+: "${AI_CTX:=$LAS_CFG_CTX}"
+: "${OLLAMA_URL:=${LAS_OLLAMA_URL:-$LAS_CFG_OLLAMA_URL}}"
+
+# name;args;description for ai help; the single-word names also make up the shell fallback menu.
+_AI_CMDS=(
+    'local;[MODEL];Agent with OS tools (Open Interpreter); approve each code run'
+    'chat;[MODEL] [PROMPT...];Plain model chat (ollama run)'
+    'shell;[REQUEST...];Shell command from plain English (whatisit)'
+    'agents;[NAME [ARGS...]];Any installed coding agent CLI, picked or by NAME (also ai NAME)'
+    'studio;;Open the Local AI Studio popup'
+    'webapp;;Open the configured web UI in the browser'
+    'remote;[HOST] [MODEL] [PROMPT...];Chat with a model on a Tailscale machine'
+    'remote models;[HOST];List the models on a Tailscale machine'
+    'remote hosts;;List online Tailscale machines (set up once with: sudo tailscale up --ssh)'
+    'remote ssh;HOST [COMMAND...];Tailscale SSH session'
+    'remote agent;HOST NAME [DIR] [ARGS...];Coding agent on a remote machine, in DIR or its home'
+    'remote tunnel;HOST SERVICE|PORT [LPORT];Forward ollama, webapp or PORT; LPORT defaults to PORT+10000'
+    'status;[deep [MODEL]];Services, tools, containers, models; deep also checks model inference'
+    'models;;List installed Ollama models'
+    'logs;[SERVICE|all] [LINES];Recent service logs, 80 lines each unless LINES'
+    'on;[docker|tailscale];Start Ollama and any configured services, then check them'
+    'stop;[docker|tailscale];Stop configured services and Ollama (Docker keeps running)'
+    'autostart;[docker|tailscale] [on|off|status];Start a service at boot (systemd, runit or OpenRC)'
+    'help;;This help'
+)
+
+_ai_state_dir() {
+    local dir=${XDG_STATE_HOME:-$HOME/.local/state}/ai
+    (umask 077 && mkdir -p "$dir") && chmod 700 "$dir" && printf '%s\n' "$dir"
+}
+
+_ai_process_starttime() {
+    [[ ${1:-} =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$1/stat" ] || return 1
+    awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
+}
+
+# PIDFILE PATTERN: print the recorded pid only while its start time and cmdline still match, so a reused pid is never hit.
+_ai_pid() {
+    local pid start
+    read -r pid start 2>/dev/null <"$1" || return 1
+    [ -n "$start" ] && [ "$(_ai_process_starttime "$pid")" = "$start" ] || return 1
+    if [ -z "${2:-}" ]; then
+        printf '%s\n' "$pid"
+        return 0
+    fi
+    [[ $(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline") == *"$2"* ]] && printf '%s\n' "$pid"
+}
+
+# SECONDS CMD...: retry the silenced CMD once a second until it succeeds.
+_ai_wait() {
+    local tries=$1
+    shift
+    until "$@" >/dev/null 2>&1; do
+        ((tries-- > 0)) || return 1
+        sleep 1
+    done
+}
+
+# Without a terminal nobody can type a password, so sudo must fail instead of waiting.
+_ai_sudo() {
+    if [ -t 0 ]; then sudo "$@"; else sudo -n "$@"; fi
+}
+
+# Without write access to the socket, docker goes through sudo.
+_ai_docker() {
+    if [ -w /var/run/docker.sock ]; then docker "$@"; else _ai_sudo docker "$@"; fi
+}
+
+_ai_up() {
+    case $1 in
+        ollama)
+            curl -fsS --max-time 3 -o /dev/null "${OLLAMA_URL%/}/api/tags" 2>/dev/null
+            ;;
+        webapp)
+            [ -n "$LAS_CFG_WEBAPP_HEALTH" ] \
+                && curl -fsS --max-time 3 -o /dev/null "$LAS_CFG_WEBAPP_HEALTH" 2>/dev/null
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# PORT SERVICE: report an existing listener before another process or container tries to bind that port.
+_ai_port_conflict() {
+    local port=$1 service=$2 listener
+    [ -n "$port" ] || return 1
+    if command -v ss >/dev/null 2>&1; then
+        listener=$(ss -H -ltnp "sport = :$port" 2>/dev/null)
+    elif python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(.2); sys.exit(0 if s.connect_ex(("127.0.0.1",int(sys.argv[1])))==0 else 1)' "$port"; then
+        listener="a process is listening (install iproute2 for process details)"
+    else
+        return 1
+    fi
+    [ -n "$listener" ] || return 1
+    printf '%s cannot start: TCP port %s is already in use. Free the port and retry.\n' "$service" "$port" >&2
+    printf '  %s\n' "$listener" >&2
+    return 0
+}
+
+# LABEL CMD...: one OK/FAIL status row.
+_ai_row() {
+    printf '%-30s' "$1"
+    if "${@:2}" >/dev/null 2>&1; then
+        printf 'OK\n'
+    else
+        printf 'FAIL\n'
+        return 1
+    fi
+}
+
+# LABEL ITEM...: print the chosen item, or nothing when cancelled.
+_ai_pick() {
+    local PS3="$1: " item
+    shift
+    [ -t 0 ] || {
+        printf 'No terminal to pick a %s on; name it on the command line.\n' "${PS3%: }" >&2
+        return 2
+    }
+    command -v fzf >/dev/null 2>&1 && {
+        printf '%s\n' "$@" | fzf --prompt="$PS3" --height=50% --layout=reverse
+        return 0
+    }
+    select item; do
+        [ -z "$item" ] || {
+            printf '%s\n' "$item"
+            break
+        }
+    done
+}
+
+# [FIRST]: installed models without embedding models, de-duplicated, FIRST on top.
+_ai_models() {
+    ollama list 2>/dev/null \
+        | awk -v first="${1:-}" 'NR > 1 && $1 != "" && !index($1, "embed") { print ($1 == first ? 0 : 1) "\t" $1 }' \
+        | sort -u | cut -f2
+}
+
+# DEFAULT [MODEL]: MODEL if installed, else a pick with DEFAULT on top, or DEFAULT (or first model) without a terminal.
+_ai_model() {
+    local models want=${2:-}
+    local -a list
+    models=$(_ai_models "$1")
+    [ -n "$models" ] || {
+        printf 'No Ollama models found; is Ollama running (ai on)?\n' >&2
+        return 1
+    }
+    if [ -z "$want" ] && [ ! -t 0 ]; then
+        want=${1:-$(head -n1 <<<"$models")}
+    fi
+    if [ -n "$want" ]; then
+        # ollama run downloads a missing model instead of failing.
+        grep -Fxq -- "$want" <<<"$models" && printf '%s\n' "$want" && return 0
+        printf 'Unknown model: %s (ai models lists them)\n' "$want" >&2
+        return 2
+    fi
+    mapfile -t list <<<"$models"
+    _ai_pick model "${list[@]}"
+}
+
+_ai_local() {
+    local model
+    command -v interpreter >/dev/null 2>&1 || {
+        printf 'Open Interpreter is not installed.\n' >&2
+        return 1
+    }
+    [ $# -le 1 ] || {
+        printf 'ai local takes no prompt: approving code runs needs its own prompt. Use ai chat for one-shot answers.\n' >&2
+        return 2
+    }
+    model=$(_ai_model "$AI_MODEL" "${1:-}") || return
+    [ -n "$model" ] || return 0
+    printf '\nOpen Interpreter | %s | code runs only after you approve it | Ctrl-C exits\n\n' "$model"
+    PYTHONWARNINGS='ignore:pkg_resources is deprecated as an API:UserWarning' \
+        interpreter --profile ollama-agent.py --model "ollama_chat/$model" --context_window "$AI_CTX"
+}
+
+_ai_chat() {
+    local model
+    model=$(_ai_model "${AI_MODEL%-coding}" "${1:-}") || return
+    [ -n "$model" ] || return 0
+    shift
+    if [ $# -gt 0 ]; then ollama run "$model" "$*"; else ollama run "$model"; fi
+}
+
+_ai_shell() {
+    local request
+    command -v whatisit >/dev/null 2>&1 || {
+        printf 'whatisit is not installed (whatisit-nl2sh).\n' >&2
+        return 1
+    }
+    if [ $# -eq 0 ]; then
+        [ -t 0 ] || {
+            printf 'Usage: ai shell REQUEST...\n' >&2
+            return 2
+        }
+        read -r -e -p 'Shell request: ' request && [ -n "$request" ] || return 0
+        set -- "$request"
+    fi
+    whatisit "$@"
+}
+
+# NAME: the program that starts that agent CLI (by id or alias), from the hub's table of every known one.
+_ai_agent_program() {
+    [ -n "${1:-}" ] || return 1
+    ai-hub agents --all 2>/dev/null | awk -F '\t' -v n="$1" '$1 == n || index("," $4 ",", "," n ",") { print $2; f = 1; exit } END { exit !f }'
+}
+
+_ai_agent() {
+    local name=${1:-} program
+    local -a names
+    [ $# -gt 0 ] && shift
+    if [ -z "$name" ]; then
+        mapfile -t names < <(ai-hub agents | cut -f1)
+        [ ${#names[@]} -gt 0 ] || {
+            printf 'No coding agent CLI is installed.\n' >&2
+            return 1
+        }
+        name=$(_ai_pick agent "${names[@]}") || return
+        [ -n "$name" ] || return 0
+    fi
+    program=$(_ai_agent_program "$name") || {
+        printf 'Unknown agent: %s (ai agents picks from the installed ones)\n' "$name" >&2
+        return 2
+    }
+    command -v "$program" >/dev/null 2>&1 || {
+        printf '%s is not installed.\n' "$program" >&2
+        return 1
+    }
+    "$program" "$@"
+}
+
+_ai_open_webapp() {
+    [ -n "$LAS_CFG_WEBAPP_URL" ] || {
+        printf 'No web_app is configured in config.json.\n' >&2
+        return 1
+    }
+    _ai_up webapp || {
+        printf '%s is not running; start it with ai on.\n' "${LAS_CFG_WEBAPP_NAME:-webapp}" >&2
+        return 1
+    }
+    if command -v xdg-open >/dev/null 2>&1; then
+        setsid -f xdg-open "$LAS_CFG_WEBAPP_URL" >/dev/null 2>&1
+    else
+        printf '%s\n' "$LAS_CFG_WEBAPP_URL"
+    fi
+}
+
+# Online Tailscale machines as DNSNAME<TAB>HOSTNAME (OS); Android has no Tailscale SSH / Ollama.
+_ai_hosts() {
+    tailscale status --json 2>/dev/null \
+        | jq -r '.Peer[]? | select(.Online and .OS != "android") | "\(.DNSName | rtrimstr("."))\t\(.HostName) (\(.OS))"'
+}
+
+# TARGET [SSH_ARGS...]: plain ssh through `tailscale nc`, which also works in userspace mode.
+_ai_ssh() {
+    local target=$1 proxy='ProxyCommand=tailscale nc %h %p'
+    shift
+    if [ -n "${TAILSCALE_SOCKET:-}" ]; then
+        proxy="ProxyCommand=tailscale --socket=$TAILSCALE_SOCKET nc %h %p"
+    fi
+    case $target in
+        *@*) ;;
+        *) target="${LAS_SSH_USER:-${USER:-}}@$target" ;;
+    esac
+    ssh -o StrictHostKeyChecking=accept-new -o KexAlgorithms=curve25519-sha256 -o "$proxy" "$target" "$@"
+}
+
+# [HOST]: HOST as given, or one picked from the online peers.
+_ai_host() {
+    local host=${1:-}
+    local -a hosts
+    if [ -z "$host" ]; then
+        mapfile -t hosts < <(_ai_hosts)
+        [ ${#hosts[@]} -gt 0 ] || {
+            printf 'No online Tailscale machines.\n' >&2
+            return 1
+        }
+        host=$(_ai_pick machine "${hosts[@]}") || return
+    fi
+    printf '%s\n' "${host%%$'\t'*}"
+}
+
+# HOST CMD...: run CMD with OLLAMA_HOST pointing at HOST's Ollama through a Tailscale SSH tunnel.
+_ai_tunnel() (
+    local port tunnel
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])') || exit 1
+    _ai_ssh "$1" -N -L "$port:127.0.0.1:$LAS_CFG_OLLAMA_PORT" </dev/null &
+    tunnel=$!
+    trap 'kill "$tunnel" 2>/dev/null' EXIT
+    export OLLAMA_HOST="127.0.0.1:$port"
+    _ai_wait 20 curl -fsS --max-time 1 -o /dev/null "http://$OLLAMA_HOST/api/tags" \
+        || {
+            printf 'Ollama on %s did not answer through the tunnel; is it running there?\n' "$1" >&2
+            exit 1
+        }
+    "${@:2}"
+)
+
+_ai_remote() {
+    local host port lport dir args program
+    command -v tailscale >/dev/null 2>&1 || {
+        printf 'Tailscale is not installed.\n' >&2
+        return 1
+    }
+    case ${1:-} in
+        hosts)
+            _ai_hosts | awk -F '\t' '{ printf "%-44s %s\n", $1, $2 } END { if (!NR) print "No online Tailscale machines." }'
+            ;;
+        models)
+            host=$(_ai_host "${2:-}") || return
+            [ -z "$host" ] || _ai_tunnel "$host" ollama list
+            ;;
+        ssh)
+            [ -n "${2:-}" ] || {
+                _ai_help 'remote ssh' >&2
+                return 2
+            }
+            _ai_ssh "$2" "${@:3}"
+            ;;
+        agent)
+            if [ -z "${2:-}" ] || ! program=$(_ai_agent_program "${3:-}"); then
+                _ai_help 'remote agent' >&2
+                return 2
+            fi
+            dir=${4:-}
+            [ -z "$dir" ] || printf -v dir '%q' "$dir"
+            printf -v args ' %q' "$program" "${@:5}"
+            # A non-login shell often lacks user-installed agent bins; a bare cd goes to the remote home.
+            # shellcheck disable=SC2016
+            _ai_ssh "$2" -t 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH";'" cd $dir &&$args"
+            ;;
+        tunnel)
+            case ${3:-} in
+                ollama) port=$LAS_CFG_OLLAMA_PORT ;;
+                webapp) port=$LAS_CFG_WEBAPP_PORT ;;
+                *) port=${3:-} ;;
+            esac
+            [ -n "${2:-}" ] && [[ $port =~ ^[0-9]+$ && ${4:-0} =~ ^[0-9]+$ ]] || {
+                _ai_help 'remote tunnel' >&2
+                return 2
+            }
+            # Shifted so the default never collides with the local stack on the same port.
+            lport=${4:-$((port + 10000))}
+            printf 'Forwarding 127.0.0.1:%s to port %s on %s; Ctrl-C stops.\n' "$lport" "$port" "$2"
+            _ai_ssh "$2" -N -L "$lport:127.0.0.1:$port"
+            ;;
+        help) _ai_help remote ;;
+        *)
+            host=$(_ai_host "${1:-}") || return
+            [ -z "$host" ] || _ai_tunnel "$host" _ai_chat "${@:2}"
+            ;;
+    esac
+}
+
+# ACTION [ARGS...]: docker compose ACTION on the configured compose file.
+_ai_compose() {
+    _ai_docker compose -f "$LAS_CFG_COMPOSE_FILE" "$@"
+}
+
+# SERVICE PORT: launch one sidecar so a bind conflict does not block unrelated services.
+_ai_compose_service() {
+    local service=$1 port=$2 running
+    running=$(_ai_compose ps --status running --services 2>/dev/null)
+    if ! grep -Fxq -- "$service" <<<"$running" && _ai_port_conflict "$port" "$service"; then
+        return 1
+    fi
+    if ! _ai_compose up -d "$service"; then
+        # Catch a port claimed between the preflight and Docker's bind attempt.
+        _ai_port_conflict "$port" "$service"
+        return 1
+    fi
+}
+
+# up|down|on|off|status SERVICE (systemd, runit, or OpenRC).
+_ai_sv() {
+    local action=$1 svc=$2
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        case $action in
+            up) _ai_sudo systemctl start "$svc" ;;
+            down) _ai_sudo systemctl stop "$svc" ;;
+            on) _ai_sudo systemctl enable "$svc" ;;
+            off) _ai_sudo systemctl disable "$svc" ;;
+            status)
+                if systemctl is-enabled "$svc" >/dev/null 2>&1; then
+                    printf '%s autostart: on\n' "$svc"
+                else
+                    printf '%s autostart: off\n' "$svc"
+                fi
+                ;;
+        esac
+        return
+    fi
+    if [ -d "/etc/sv/$svc" ] && command -v sv >/dev/null 2>&1; then
+        local dir="/etc/sv/$svc" link="/var/service/$svc"
+        case $action in
+            up)
+                if [ ! -e "$link" ]; then
+                    _ai_sudo touch "$dir/down" && _ai_sudo ln -s "$dir" "$link" || return 1
+                    _ai_wait 10 _ai_sudo sv status "$svc"
+                fi
+                _ai_sudo sv up "$svc"
+                ;;
+            down) [ ! -e "$link" ] || _ai_sudo sv down "$svc" ;;
+            on) _ai_sudo rm -f "$dir/down" && { [ -e "$link" ] || _ai_sudo ln -s "$dir" "$link"; } ;;
+            off) _ai_sudo touch "$dir/down" ;;
+            status)
+                if [ -e "$link" ] && [ ! -e "$dir/down" ]; then
+                    printf '%s autostart: on\n' "$svc"
+                else
+                    printf '%s autostart: off\n' "$svc"
+                fi
+                ;;
+        esac
+        return
+    fi
+    if command -v rc-service >/dev/null 2>&1; then
+        case $action in
+            up) _ai_sudo rc-service "$svc" start ;;
+            down) _ai_sudo rc-service "$svc" stop ;;
+            on) _ai_sudo rc-update add "$svc" default ;;
+            off) _ai_sudo rc-update del "$svc" default ;;
+            status)
+                if rc-update show default 2>/dev/null | grep -qw -- "$svc"; then
+                    printf '%s autostart: on\n' "$svc"
+                else
+                    printf '%s autostart: off\n' "$svc"
+                fi
+                ;;
+        esac
+        return
+    fi
+    printf 'No supported service manager found for %s (checked systemd, runit, OpenRC).\n' "$svc" >&2
+    return 1
+}
+
+_ai_autostart() {
+    local svc=docker
+    case ${1:-} in
+        docker) shift ;;
+        tailscale)
+            svc=tailscaled
+            shift
+            ;;
+    esac
+    case ${1:-status} in
+        on | enable) _ai_sv on "$svc" && _ai_sv status "$svc" ;;
+        off | disable | remove) _ai_sv off "$svc" && _ai_sv status "$svc" ;;
+        status) _ai_sv status "$svc" ;;
+        *)
+            _ai_help autostart >&2
+            return 2
+            ;;
+    esac
+}
+
+# SERVICE FILE_STEM MATCH PORT CMD...: unless SERVICE answers, run CMD detached with pid and log in the state dir.
+_ai_start() {
+    local svc=$1 stem=$2 match=$3 port=$4 file pid start
+    shift 4
+    _ai_up "$svc" && {
+        printf '%s is already running.\n' "$svc"
+        return 0
+    }
+    file="$(_ai_state_dir)/$stem" || return 1
+    # A live pidfile means it is still starting; a second copy would only fail to bind the port.
+    if ! _ai_pid "$file.pid" "$match" >/dev/null; then
+        _ai_port_conflict "$port" "$svc" && return 1
+        # Own session, so Ctrl-C at the prompt never reaches it; setsid execs, so $! is the server.
+        (
+            setsid nohup "$@" >"$file.log" 2>&1 </dev/null &
+            pid=$!
+            start=$(_ai_process_starttime "$pid") && printf '%s %s\n' "$pid" "$start" >"$file.pid"
+        ) || {
+            printf '%s exited at once; see ai logs %s.\n' "$svc" "$stem" >&2
+            return 1
+        }
+        printf 'Started %s.\n' "$svc"
+    fi
+    _ai_wait 30 _ai_up "$svc" && return 0
+    printf '%s did not become ready; see ai logs %s.\n' "$svc" "$stem" >&2
+    return 1
+}
+
+# SERVICE FILE_STEM MATCH: stop what _ai_start recorded and wait for the exit.
+_ai_kill() {
+    local svc=$1 stem=$2 match=$3 file pid
+    file="$(_ai_state_dir)/$stem.pid" || return 1
+    [ -f "$file" ] || return 0
+    if ! pid=$(_ai_pid "$file" "$match"); then
+        printf 'Ignoring stale %s pidfile; nothing was stopped.\n' "$svc" >&2
+    elif kill "$pid" 2>/dev/null && _ai_wait 30 test ! -e "/proc/$pid"; then
+        printf 'Stopped %s.\n' "$svc"
+    else
+        printf '%s (pid %s) did not exit.\n' "$svc" "$pid" >&2
+        return 1
+    fi
+    rm -f -- "$file"
+}
+
+_ai_on() {
+    local failed=0 spec service port
+    local -a specs
+    case ${1:-} in
+        docker)
+            _ai_sv up docker
+            return
+            ;;
+        tailscale)
+            _ai_sv up tailscaled && _ai_sudo tailscale up
+            return
+            ;;
+        '') ;;
+        *)
+            _ai_help on >&2
+            return 2
+            ;;
+    esac
+    command -v ollama >/dev/null 2>&1 || {
+        printf 'Ollama is not installed.\n' >&2
+        return 1
+    }
+    if [ -n "$LAS_CFG_COMPOSE_FILE" ]; then
+        if ! _ai_docker info >/dev/null 2>&1 && ! { _ai_sv up docker && _ai_wait 30 _ai_docker info; }; then
+            printf 'Docker did not become ready.\n' >&2
+            return 1
+        fi
+        read -ra specs <<<"$LAS_CFG_COMPOSE_SERVICES"
+        for spec in "${specs[@]}"; do
+            service=${spec%%:*}
+            port=${spec#*:}
+            [ "$port" = "$service" ] && port=''
+            _ai_compose_service "$service" "$port" || failed=1
+        done
+    fi
+    _ai_start ollama ollama-serve 'ollama serve' "$LAS_CFG_OLLAMA_PORT" \
+        env OLLAMA_CONTEXT_LENGTH="$AI_CTX" OLLAMA_KV_CACHE_TYPE="${OLLAMA_KV_CACHE_TYPE:-q8_0}" \
+        OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-30m}" OLLAMA_LOAD_TIMEOUT="${OLLAMA_LOAD_TIMEOUT:-15m}" \
+        ollama serve || failed=1
+    if [ ${#LAS_CFG_WEBAPP_CMD[@]} -gt 0 ]; then
+        if [ -n "$LAS_CFG_WEBAPP_DIR" ]; then
+            _ai_start webapp "$LAS_CFG_WEBAPP_LOG" "$LAS_CFG_WEBAPP_MATCH" "$LAS_CFG_WEBAPP_PORT" \
+                env -C "$LAS_CFG_WEBAPP_DIR" "${LAS_CFG_WEBAPP_CMD[@]}" || failed=1
+        else
+            _ai_start webapp "$LAS_CFG_WEBAPP_LOG" "$LAS_CFG_WEBAPP_MATCH" "$LAS_CFG_WEBAPP_PORT" \
+                "${LAS_CFG_WEBAPP_CMD[@]}" || failed=1
+        fi
+    fi
+    _ai_status || failed=1
+    return "$failed"
+}
+
+_ai_stop() {
+    local failed=0 spec
+    local -a specs names
+    case ${1:-} in
+        docker)
+            _ai_sv down docker
+            return
+            ;;
+        tailscale)
+            _ai_sudo tailscale down
+            _ai_sv down tailscaled
+            return
+            ;;
+        '') ;;
+        *)
+            _ai_help stop >&2
+            return 2
+            ;;
+    esac
+    if [ ${#LAS_CFG_WEBAPP_CMD[@]} -gt 0 ]; then
+        _ai_kill "${LAS_CFG_WEBAPP_NAME:-webapp}" "$LAS_CFG_WEBAPP_LOG" "$LAS_CFG_WEBAPP_MATCH" || failed=1
+    fi
+    _ai_kill ollama ollama-serve 'ollama serve' || failed=1
+    if [ -n "$LAS_CFG_COMPOSE_FILE" ] && { [ -S /var/run/docker.sock ] || pgrep -x dockerd >/dev/null 2>&1; }; then
+        read -ra specs <<<"$LAS_CFG_COMPOSE_SERVICES"
+        names=()
+        for spec in "${specs[@]}"; do
+            names+=("${spec%%:*}")
+        done
+        if [ ${#names[@]} -gt 0 ]; then
+            _ai_compose stop "${names[@]}" >/dev/null || {
+                printf 'Could not stop configured compose containers.\n' >&2
+                failed=1
+            }
+        fi
+    fi
+    return "$failed"
+}
+
+# [deep [MODEL]]: one row per check; non-zero when a required service is down.
+_ai_status() {
+    local failed=0 name svc tool state states body program spec model
+    local -a specs
+    [ "${1:-deep}" = deep ] || {
+        _ai_help status >&2
+        return 2
+    }
+    _ai_row ollama _ai_up ollama || failed=1
+    if [ -n "$LAS_CFG_WEBAPP_URL" ]; then
+        _ai_row "${LAS_CFG_WEBAPP_NAME:-webapp}" _ai_up webapp || failed=1
+    fi
+    for tool in interpreter whatisit tailscale; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            state=installed
+        else
+            state='not installed (optional)'
+        fi
+        printf '%-30s%s\n' "$tool" "$state"
+    done
+    if command -v ai-hub >/dev/null 2>&1; then
+        while IFS=$'\t' read -r name program _; do
+            printf '%-30s%s\n' "$name" "installed ($program)"
+        done < <(ai-hub agents)
+    fi
+    if [ -n "$LAS_CFG_COMPOSE_FILE" ]; then
+        local compose_dir
+        compose_dir=$(dirname "$LAS_CFG_COMPOSE_FILE")
+        states=$(_ai_docker ps -a --format '{{.Label "com.docker.compose.project.working_dir"}}/{{.Label "com.docker.compose.service"}}\t{{.State}}' 2>/dev/null)
+        read -ra specs <<<"$LAS_CFG_COMPOSE_SERVICES"
+        for spec in "${specs[@]}"; do
+            svc=${spec%%:*}
+            state=$(awk -F '\t' -v key="$compose_dir/$svc" '$1 == key { print $2 }' <<<"$states")
+            printf '%-30s%s\n' "container $svc" "${state:-missing}"
+            [ "$state" = running ] || failed=1
+        done
+    fi
+    printf 'Installed models:\n'
+    ollama list 2>/dev/null || failed=1
+    if [ "${1:-}" = deep ]; then
+        if command -v whatisit >/dev/null 2>&1; then
+            _ai_row 'whatisit inference' whatisit --idle-timeout 300 -q print the word OK || failed=1
+        fi
+        model=${2:-$AI_MODEL}
+        [ -n "$model" ] || model=$(_ai_models | head -n1)
+        if [ -n "$model" ]; then
+            printf -v body '{"model":"%s","messages":[{"role":"user","content":"Reply only with OK."}],"stream":false,"think":false}' "$model"
+            _ai_row "model $model" curl -fsS --max-time 900 -o /dev/null -d "$body" "${OLLAMA_URL%/}/api/chat" || failed=1
+        fi
+    fi
+    return "$failed"
+}
+
+_ai_logs() {
+    local which=${1:-all} lines=${2:-80} dir
+    local -a names=(ollama)
+    [ -n "$LAS_CFG_WEBAPP_LOG" ] && names+=("$LAS_CFG_WEBAPP_LOG")
+    [[ $lines =~ ^[1-9][0-9]*$ ]] || {
+        _ai_help logs >&2
+        return 2
+    }
+    if [ "$which" != all ]; then
+        local known=0 n
+        for n in "${names[@]}"; do
+            [ "$n" = "$which" ] && known=1
+        done
+        [ "$known" -eq 1 ] || {
+            _ai_help logs >&2
+            return 2
+        }
+    fi
+    dir=$(_ai_state_dir) || return 1
+    local name stem
+    for name in "${names[@]}"; do
+        [ "$which" = all ] || [ "$which" = "$name" ] || continue
+        stem=$name
+        [ "$name" = ollama ] && stem=ollama-serve
+        printf '==> %s <==\n' "$name"
+        tail -n "$lines" "$dir/$stem.log" 2>/dev/null || printf 'No log yet.\n'
+    done
+}
+
+# [PREFIX]: usage lines from _AI_CMDS, all of them or those starting with PREFIX.
+_ai_help() {
+    local entry name args desc prog
+    prog=${0##*/}
+    case $prog in
+        bash | sh | ai | -*) prog=ai-cli ;;
+    esac
+    [ -n "${1:-}" ] || printf 'Usage: %s [COMMAND [ARGS...]]   no COMMAND lists these commands\n' "$prog"
+    for entry in "${_AI_CMDS[@]}"; do
+        IFS=';' read -r name args desc <<<"$entry"
+        [[ $name == "${1:-}"* ]] || continue
+        printf '  %s %-44s %s\n' "$prog" "$name $args" "$desc"
+    done
+}
+
+ai() {
+    local entry name desc choice toggle_bin
+    local -a items
+    if [ $# -eq 0 ]; then
+        [ -t 0 ] || {
+            _ai_help
+            return 0
+        }
+        for entry in "${_AI_CMDS[@]}"; do
+            IFS=';' read -r name _ desc <<<"$entry"
+            [[ $name == *' '* ]] || items+=("$name: $desc")
+        done
+        choice=$(_ai_pick command "${items[@]}")
+        [ -n "$choice" ] || return 0
+        set -- "${choice%%:*}"
+    fi
+    local cmd=$1
+    shift
+    case $cmd in
+        local | interpreter) _ai_local "$@" ;;
+        chat) _ai_chat "$@" ;;
+        shell | nl2sh | whatisit) _ai_shell "$@" ;;
+        agents) _ai_agent "$@" ;;
+        studio)
+            toggle_bin=$(command -v local-ai-studio-toggle 2>/dev/null || printf '%s\n' "$HOME/.local/bin/local-ai-studio-toggle")
+            "$toggle_bin"
+            ;;
+        webapp) _ai_open_webapp ;;
+        remote) _ai_remote "$@" ;;
+        status | health) _ai_status "$@" ;;
+        models) ollama list ;;
+        logs) _ai_logs "$@" ;;
+        on | start) _ai_on "$@" ;;
+        stop) _ai_stop "$@" ;;
+        autostart) _ai_autostart "$@" ;;
+        help) _ai_help ;;
+        *)
+            if _ai_agent_program "$cmd" >/dev/null; then
+                _ai_agent "$cmd" "$@"
+            elif _ai_models | grep -Fxq -- "$cmd"; then
+                _ai_local "$cmd" "$@"
+            else
+                printf 'Unknown command: %s (ai help lists them)\n' "$cmd" >&2
+                return 2
+            fi
+            ;;
+    esac
+}
+
+ai "$@"
