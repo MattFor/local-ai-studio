@@ -359,10 +359,10 @@ _ai_remote() {
                 webapp) port=$LAS_CFG_WEBAPP_PORT ;;
                 *) port=${3:-} ;;
             esac
-            [ -n "${2:-}" ] && [[ $port =~ ^[0-9]+$ && ${4:-0} =~ ^[0-9]+$ ]] || {
+            if [ -z "${2:-}" ] || ! [[ $port =~ ^[0-9]+$ && ${4:-0} =~ ^[0-9]+$ ]]; then
                 _ai_help 'remote tunnel' >&2
                 return 2
-            }
+            fi
             # Shifted so the default never collides with the local stack on the same port.
             lport=${4:-$((port + 10000))}
             printf 'Forwarding 127.0.0.1:%s to port %s on %s; Ctrl-C stops.\n' "$lport" "$port" "$2"
