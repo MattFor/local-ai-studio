@@ -483,7 +483,8 @@ pub fn run(name: &str, args: &Value, toolbox: &Toolbox, counts: &mut Counts) -> 
 							hand_to_terminal(toolbox, terminal_command.clone())
 						}
 					} else {
-						exec::run_command(&command, sandbox)
+						// read-only commands too: the check only judges the text, the sandbox is a wall
+						exec::run_command(&command, sandbox || toolbox.mode == Mode::Sandbox)
 					}
 				},
 			)
@@ -676,11 +677,8 @@ pub fn run(name: &str, args: &Value, toolbox: &Toolbox, counts: &mut Counts) -> 
 		"type_in_terminal" => {
 			counts.terminals += 1;
 			let (target, typed, enter) = (text("target"), text("text"), args["enter"].as_bool().unwrap_or(false));
-			let act = if enter {
-				exec::classify(&typed).max(Act::Change)
-			} else {
-				Act::Change
-			};
+			// Enter can follow in a call of its own, so the text counts either way.
+			let act = exec::classify(&typed).max(Act::Change);
 			match decide(toolbox.mode, act) {
 				Decision::Sandbox => Output::text(
 					"refused in sandbox mode",

@@ -42,7 +42,21 @@ The model may call these without a separate install unless noted:
 - `remember`, `forget`, `start_agent`
 - `tracker` when that program is installed
 
-Sandbox mode refuses changes on this machine and on remote hosts.
+## Approval modes
+
+F2 switches the mode. Every mode reads files, looks at windows, searches and fetches pages without a question. Files that look like keys, tokens or secrets are the exception: only Free for all reads them unasked.
+
+| Mode         | Commands and changes                                                                         |
+|--------------|----------------------------------------------------------------------------------------------|
+| Manual       | Asks before everything that does more than look.                                             |
+| Auto         | Asks before it deletes, stops or escalates, and before it touches keys, tokens or secrets.   |
+| Free for all | Never asks.                                                                                  |
+| Sandbox      | Runs commands in bubblewrap and refuses keys, tokens and secrets. Remote hosts only look on. |
+
+- A command only counts as looking when every word is plain and the program is known to change nothing. Variables, file patterns, redirections and wrappers such as `env` or `xargs` end that.
+- Auto also asks when a command builds its words while it runs, such as `$(…)` or `$NAME`. It does not ask before it runs a program or a script, such as `python3 x.py`.
+- The sandbox has no network and one writable folder. It hides `/run`, live sockets, environment variables and every hidden file and folder in the home except installed toolchains. Other files stay readable.
+- `calculate` never asks. It runs in a stricter sandbox that shows only the installed programs.
 
 ## The ai hub
 
