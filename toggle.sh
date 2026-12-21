@@ -30,6 +30,14 @@ find_window() {
 state="${XDG_STATE_HOME:-$HOME/.local/state}/local-ai-studio"
 mkdir -p "$state"
 runtime="${XDG_RUNTIME_DIR:-$state}"
+# A second press while the window opens must not start another one.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$runtime/local-ai-studio-toggle.lock"
+    flock -n 9 || exit 0
+fi
+
+# Without the lock, or the open window would keep it.
+launch() { setsid -f "$@" 9>&-; }
 
 remember() {
     local win=$1
@@ -91,26 +99,26 @@ fi
 
 terminal_cmd="${LAS_TERMINAL:-$LAS_CFG_TERMINAL}"
 if [ -n "$terminal_cmd" ]; then
-    LAS_TITLE="$title" LAS_GEOMETRY="$geometry" LAS_BIN="$bin" setsid -f bash -c "$terminal_cmd"
+    LAS_TITLE="$title" LAS_GEOMETRY="$geometry" LAS_BIN="$bin" launch bash -c "$terminal_cmd"
 elif command -v xfce4-terminal >/dev/null 2>&1; then
-    setsid -f xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar \
+    launch xfce4-terminal --disable-server --title="$title" --hide-menubar --hide-toolbar --hide-scrollbar \
         --geometry="$geometry" -x "$bin"
 elif command -v alacritty >/dev/null 2>&1; then
-    setsid -f alacritty --title "$title" -e "$bin"
+    launch alacritty --title "$title" -e "$bin"
 elif command -v kitty >/dev/null 2>&1; then
-    setsid -f kitty --title "$title" "$bin"
+    launch kitty --title "$title" "$bin"
 elif command -v foot >/dev/null 2>&1; then
-    setsid -f foot --title "$title" "$bin"
+    launch foot --title "$title" "$bin"
 elif command -v wezterm >/dev/null 2>&1; then
-    setsid -f wezterm start -- "$bin"
+    launch wezterm start -- "$bin"
 elif command -v gnome-terminal >/dev/null 2>&1; then
-    setsid -f gnome-terminal --title="$title" -- "$bin"
+    launch gnome-terminal --title="$title" -- "$bin"
 elif command -v konsole >/dev/null 2>&1; then
-    setsid -f konsole --title "$title" -e "$bin"
+    launch konsole --title "$title" -e "$bin"
 elif command -v xterm >/dev/null 2>&1; then
-    setsid -f xterm -T "$title" -geometry "$geometry" -e "$bin"
+    launch xterm -T "$title" -geometry "$geometry" -e "$bin"
 elif command -v x-terminal-emulator >/dev/null 2>&1; then
-    setsid -f x-terminal-emulator -e "$bin"
+    launch x-terminal-emulator -e "$bin"
 else
     printf 'No supported terminal emulator found. Set LAS_TERMINAL or config.json "terminal".\n' >&2
     exit 1

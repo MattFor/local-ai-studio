@@ -20,6 +20,7 @@
 - Text typed into a terminal is checked even when Enter follows in a second step.
 - More files count as secrets: `tea`, Docker, `rclone`, PostgreSQL, npm and Git logins, `.pem` files, other SSH key names
   and browser passwords.
+- Two quick presses of the shortcut no longer open two windows.
 - `app-text` removes control characters from window titles and page text.
 - Updated the TLS library and its list of trusted certificate authorities.
 
