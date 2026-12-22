@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.1.1] - 02:57 CET 22-12-2026
 
 ### Changed
 
@@ -68,5 +68,6 @@ First public release.
 - Optional `config.json` for paths, models, a remote Ollama peer, remote machines, compose stacks, a web UI, extra menu
   items and extra chat databases. With no file, everything runs on one Linux machine with Ollama.
 
+[1.1.1]: https://github.com/MattFor/local-ai-studio/releases/tag/v1.1.1
 [1.1.0]: https://github.com/MattFor/local-ai-studio/releases/tag/v1.1.0
 [1.0.0]: https://github.com/MattFor/local-ai-studio/releases/tag/v1.0.0

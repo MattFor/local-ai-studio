@@ -1,6 +1,6 @@
 [package]
 name = "local-ai-studio"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Popup chat for local Ollama models, plus a hub for AI services and coding-agent usage"
