@@ -4,7 +4,10 @@
 pub mod agentstats;
 pub mod clis;
 pub mod config;
+pub mod explorer;
+pub mod http;
 pub mod md;
+pub mod prices;
 pub mod stats;
 pub mod statsview;
 pub mod usage;

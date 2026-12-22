@@ -14,11 +14,16 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 use local_ai_studio::clis::{self, Cli};
 use local_ai_studio::config::{self, Config};
-use local_ai_studio::{agentstats, stats, statsview, usage};
+use local_ai_studio::explorer::{self, Live, Stats};
+use local_ai_studio::{agentstats, http, stats, statsview, usage};
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::crossterm::event::{
+	self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+	MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
@@ -322,10 +327,13 @@ struct Hub {
 	records: Option<(Instant, Vec<stats::Record>)>,
 	usage: Option<Vec<usage::Row>>,
 	usage_asked: Option<Instant>,
-	/// Stats shows local replies, the cloud agents' own usage, or their plan limits.
-	stats_view: usize,
-	/// Which of `statsview::RANGES` the agents' usage covers.
-	stats_range: usize,
+	stats: Stats,
+	/// The keys go to the stats instead of the menu.
+	inside: bool,
+	/// As last drawn: the menu's items, and the panel beside them.
+	menu: Vec<(Rect, usize)>,
+	panel_area: Rect,
+	hover: Option<usize>,
 	agents: Option<Vec<agentstats::Summary>>,
 	agents_asked: Option<Instant>,
 	flash: Option<(String, Instant)>,
@@ -342,14 +350,7 @@ fn listening(port: u16) -> bool {
 }
 
 fn json(url: &str) -> Value {
-	ureq::AgentBuilder::new()
-		.timeout(Duration::from_millis(1500))
-		.build()
-		.get(url)
-		.call()
-		.ok()
-		.and_then(|r| r.into_json().ok())
-		.unwrap_or_default()
+	http::json(http::within(Duration::from_secs(10)).get(url).call()).unwrap_or_default()
 }
 
 fn quiet_output(program: &str, args: &[String]) -> Option<String> {
@@ -541,8 +542,11 @@ impl Hub {
 			records: None,
 			usage: None,
 			usage_asked: None,
-			stats_view: 0,
-			stats_range: statsview::RANGES.len() - 1,
+			stats: Stats::default(),
+			inside: false,
+			menu: Vec::new(),
+			panel_area: Rect::default(),
+			hover: None,
 			agents: None,
 			agents_asked: None,
 			flash: None,
@@ -568,16 +572,35 @@ impl Hub {
 				drawn = Instant::now();
 				dirty = false;
 			}
-			if event::poll(Duration::from_millis(50))? {
-				dirty = true;
-				if let Event::Key(key) = event::read()?
-					&& key.kind == KeyEventKind::Press
-					&& let Some(job) = self.key(key.code, key.modifiers)
-				{
-					ratatui::restore();
+			// Everything that waits is handled before the next draw: a moving pointer sends far more than screens.
+			let mut wait = Duration::from_millis(50);
+			while event::poll(wait)? {
+				wait = Duration::ZERO;
+				let job = match event::read()? {
+					Event::Key(key) if key.kind == KeyEventKind::Press => {
+						dirty = true;
+						self.key(key.code, key.modifiers)
+					}
+					Event::Mouse(mouse) => {
+						let (changed, job) = self.mouse(mouse);
+						dirty |= changed;
+						job
+					}
+					Event::Resize(..) => {
+						dirty = true;
+						None
+					}
+					_ => None,
+				};
+				if let Some(job) = job {
+					close_terminal();
 					job();
-					*terminal = ratatui::init();
+					*terminal = open_terminal();
 					terminal.clear()?;
+					dirty = true;
+				}
+				if self.quit {
+					break;
 				}
 			}
 			while let Ok(msg) = self.rx.try_recv() {
@@ -591,7 +614,10 @@ impl Hub {
 					}
 					Msg::Flash(text) => self.flash = Some((text, Instant::now())),
 					Msg::Usage(rows) => self.usage = Some(rows),
-					Msg::Agents(rows) => self.agents = Some(rows),
+					Msg::Agents(rows) => {
+						self.agents = Some(rows);
+						self.records = None;
+					}
 					Msg::ShellResult(stdout, stderr, ok) => {
 						self.shell = Some(ShellView::Result(stdout, stderr, ok));
 					}
@@ -720,9 +746,90 @@ impl Hub {
 			.as_ref()
 			.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(10))
 		{
-			self.records = Some((Instant::now(), stats::load()));
+			let records = stats::load();
+			self.stats.refresh(self.agents.as_deref(), &records);
+			self.records = Some((Instant::now(), records));
 		}
 		&self.records.as_ref().unwrap().1
+	}
+
+	fn select(&mut self, item: usize) {
+		self.selected = item;
+		self.text_asked = None;
+		self.inside = false;
+	}
+
+	/// The pointer: whether the screen changed, and what to run in the terminal.
+	fn mouse(&mut self, event: MouseEvent) -> (bool, Option<Box<dyn FnOnce()>>) {
+		if self.shell.is_some() {
+			return (false, None);
+		}
+		let at = Position::new(event.column, event.row);
+		let n = self.items.len();
+		let down = event.kind == MouseEventKind::ScrollDown;
+		let wheel = down || event.kind == MouseEventKind::ScrollUp;
+		// A stretch marked in the chart may end anywhere on the screen.
+		let marking = matches!(
+			event.kind,
+			MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+		);
+		if marking && self.panel() == Some(Panel::Stats) {
+			return (self.stats.mouse(event), None);
+		}
+		if self.panel_area.contains(at) {
+			let left = self.hover.take().is_some();
+			match self.panel() {
+				Some(Panel::Stats) => {
+					self.inside |= matches!(event.kind, MouseEventKind::Down(_));
+					return (self.stats.mouse(event) || left, None);
+				}
+				Some(Panel::Models) if wheel => self.move_model_selection(if down { 1 } else { -1 }),
+				Some(Panel::Logs) if wheel => self.next_log(down),
+				_ => return (left, None),
+			}
+			return (true, None);
+		}
+		let over = self.menu.iter().find(|(area, _)| area.contains(at)).map(|(_, i)| *i);
+		match event.kind {
+			MouseEventKind::Moved => {
+				let changed = over != self.hover;
+				self.hover = over;
+				// Leaving the stats clears what was lit there.
+				return (self.stats.mouse(event) || changed, None);
+			}
+			MouseEventKind::Down(MouseButton::Left) => match over {
+				// The first click shows what an item does, the second one does it; a panel opens at once.
+				Some(i) => {
+					let open = i == self.selected || matches!(self.items[i].action, Action::Show(_));
+					self.select(i);
+					return (true, open.then(|| self.activate(i)).flatten());
+				}
+				// The menu may be hidden: the lines above and below the stats lead back to it.
+				None => self.inside = false,
+			},
+			_ if wheel && !self.inside => self.select((self.selected + if down { 1 } else { n - 1 }) % n),
+			_ => return (false, None),
+		}
+		(true, None)
+	}
+
+	fn next_log(&mut self, forward: bool) {
+		let n = self.log_sources.len().max(1);
+		self.log_source = (self.log_source + if forward { 1 } else { n - 1 }) % n;
+	}
+
+	fn stats_key(&mut self, code: KeyCode) {
+		match code {
+			KeyCode::Esc => self.inside = false,
+			KeyCode::Char('q') => self.quit = true,
+			KeyCode::Char('r') => (self.agents_asked, self.usage_asked) = (None, None),
+			KeyCode::Tab => _ = self.stats.key(KeyCode::Char('p')),
+			KeyCode::Char('?') => {
+				let keys = |item: &Item| matches!(item.action, Action::Show(Panel::Help));
+				self.select(self.items.iter().position(keys).unwrap_or(self.selected));
+			}
+			_ => _ = self.stats.key(code),
+		}
 	}
 
 	fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> Option<Box<dyn FnOnce()>> {
@@ -730,30 +837,19 @@ impl Hub {
 			self.shell_key(code);
 			return None;
 		}
-		let pick = |i: usize, hub: &mut Hub| {
-			hub.selected = i;
-			hub.text_asked = None;
-		};
+		self.hover = None;
 		let panel = self.panel();
 		match code {
-			KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
 			KeyCode::Char('c') if mods.contains(KeyModifiers::CONTROL) => self.quit = true,
-			// Models picks with ←→ like Stats and Logs, so ↑↓ always move the menu.
+			_ if self.inside && panel == Some(Panel::Stats) => self.stats_key(code),
+			KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+			// Models picks with ←→ like Logs, so ↑↓ always move the menu.
 			KeyCode::Left if panel == Some(Panel::Models) => self.move_model_selection(-1),
 			KeyCode::Right if panel == Some(Panel::Models) => self.move_model_selection(1),
-			KeyCode::Up | KeyCode::Char('k') => pick((self.selected + self.items.len() - 1) % self.items.len(), self),
-			KeyCode::Down | KeyCode::Char('j') => pick((self.selected + 1) % self.items.len(), self),
-			KeyCode::Left | KeyCode::Right if panel == Some(Panel::Logs) && self.log_sources.len() > 1 => {
-				let n = self.log_sources.len();
-				let step = if code == KeyCode::Left { n - 1 } else { 1 };
-				self.log_source = (self.log_source + step) % n;
-			}
-			KeyCode::Char('f') if panel == Some(Panel::Stats) && self.stats_view == 1 => {
-				self.stats_range = (self.stats_range + 1) % statsview::RANGES.len();
-			}
-			KeyCode::Left | KeyCode::Right if panel == Some(Panel::Stats) => {
-				self.stats_view = (self.stats_view + if code == KeyCode::Right { 1 } else { 2 }) % 3;
-			}
+			KeyCode::Up | KeyCode::Char('k') => self.select((self.selected + self.items.len() - 1) % self.items.len()),
+			KeyCode::Down | KeyCode::Char('j') => self.select((self.selected + 1) % self.items.len()),
+			KeyCode::Left | KeyCode::Right if panel == Some(Panel::Logs) => self.next_log(code == KeyCode::Right),
+			KeyCode::Right | KeyCode::Tab if panel == Some(Panel::Stats) => self.inside = true,
 			KeyCode::Enter if panel == Some(Panel::Models) => {
 				return self
 					.current_model()
@@ -762,7 +858,7 @@ impl Hub {
 			KeyCode::Enter | KeyCode::Char(' ') => return self.activate(self.selected),
 			KeyCode::Char(c) if c != ' ' => {
 				if let Some(i) = self.items.iter().position(|it| it.key == c) {
-					pick(i, self);
+					self.select(i);
 					return self.activate(i);
 				}
 			}
@@ -775,7 +871,10 @@ impl Hub {
 		let action = self.items[i].action.clone();
 		match action {
 			Action::Toggle => self.toggle(),
-			Action::Show(_) => None,
+			Action::Show(panel) => {
+				self.inside = panel == Panel::Stats;
+				None
+			}
 			// These detach their own windows and return within a second or two; the thread keeps the menu moving.
 			Action::Detach(program, args) => {
 				let (tx, title) = (self.tx.clone(), self.items[i].title.clone());
@@ -884,7 +983,11 @@ impl Hub {
 		let [header, body, footer] =
 			Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(area);
 		self.draw_header(frame, header);
-		let [menu, panel] = Layout::horizontal([Constraint::Length(24), Constraint::Min(20)]).areas(body);
+		// On a narrow screen the stats take the menu's place while the keys are theirs.
+		let inside = self.inside && self.panel() == Some(Panel::Stats);
+		let menu_width = if inside && area.width < 130 { 0 } else { 24 };
+		let [menu, panel] = Layout::horizontal([Constraint::Length(menu_width), Constraint::Min(20)]).areas(body);
+		self.panel_area = panel;
 		self.draw_menu(frame, menu);
 		self.draw_panel(frame, panel);
 		let hint = match &self.flash {
@@ -898,8 +1001,12 @@ impl Hub {
 					"No installed models · ↑↓ move · q quits"
 				} else if self.panel() == Some(Panel::Models) {
 					"←→ select model · Enter chat · ↑↓ move · q quits"
+				} else if inside {
+					"Esc or a click here: menu · right click goes back · ? keys"
+				} else if self.panel() == Some(Panel::Stats) {
+					"Enter or a click goes into the stats · ↑↓ move · q quits"
 				} else {
-					"↑↓ move · Enter open · letters jump · ←→ inside Stats, Logs and Models · q quits"
+					"↑↓ or click to choose · Enter or a second click opens · letters jump · q quits"
 				},
 				Style::new().fg(DIM),
 			),
@@ -1027,9 +1134,10 @@ impl Hub {
 		frame.render_widget(Paragraph::new(line), area);
 	}
 
-	fn draw_menu(&self, frame: &mut Frame, area: Rect) {
+	fn draw_menu(&mut self, frame: &mut Frame, area: Rect) {
 		let mut lines = Vec::new();
 		let mut selected_row = 0;
+		let mut rows = Vec::new();
 		for (i, item) in self.items.iter().enumerate() {
 			if item.group {
 				lines.push(Line::from(Span::styled(
@@ -1041,9 +1149,12 @@ impl Hub {
 				selected_row = lines.len();
 				let style = Style::new().fg(WHITE).bg(SELECT_BG).add_modifier(Modifier::BOLD);
 				(style, style)
+			} else if self.hover == Some(i) {
+				(Style::new().fg(TEXT).bg(CHIP_BG), Style::new().fg(GRAY).bg(CHIP_BG))
 			} else {
 				(Style::new().fg(TEXT), Style::new().fg(DIM))
 			};
+			rows.push((lines.len(), i));
 			let pad = (area.width as usize).saturating_sub(item.title.chars().count() + 5);
 			lines.push(Line::from(vec![
 				Span::styled(format!(" {}{}", item.title, " ".repeat(pad)), style),
@@ -1052,6 +1163,19 @@ impl Hub {
 		}
 		// A short terminal scrolls the menu so the selection stays in view.
 		let scroll = (selected_row + 1).saturating_sub(area.height.saturating_sub(2) as usize) as u16;
+		let inner = Block::bordered().inner(area);
+		self.menu = rows
+			.into_iter()
+			.filter_map(|(row, item)| {
+				let y = (row as u16).checked_sub(scroll).filter(|y| *y < inner.height)?;
+				let spot = Rect {
+					y: inner.y + y,
+					height: 1,
+					..inner
+				};
+				(inner.width > 0).then_some((spot, item))
+			})
+			.collect();
 		frame.render_widget(
 			Paragraph::new(lines).scroll((scroll, 0)).block(
 				Block::bordered()
@@ -1086,46 +1210,20 @@ impl Hub {
 
 	/// The same screen as the Studio's Stats tab, read straight from the shared stats files.
 	fn draw_stats(&mut self, frame: &mut Frame, area: Rect) {
-		let [body, hint] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(area);
 		self.records();
-		if self.stats_view > 0 {
-			self.want_agents();
-		}
-		if self.stats_view == 2 {
+		self.want_agents();
+		if self.stats.wants_limits() {
 			self.want_usage();
 		}
-		let records = self.records.as_ref().map_or(&[][..], |(_, r)| r);
-		if self.stats_view == 1 {
-			statsview::draw_agents(
-				frame,
-				body,
-				self.agents.as_deref(),
-				records,
-				&self.host,
-				self.stats_range,
-			);
-		} else if self.stats_view == 2 {
-			let history = agentstats::all_rows(self.agents.as_deref().unwrap_or_default(), records);
-			statsview::draw_usage(frame, body, self.usage.as_deref(), &history);
-		} else {
-			let view = statsview::View {
-				records,
-				loaded: &self.snapshot.loaded,
-				host: &self.host,
-				via: &self.host,
-				chart_title: "Replies per day",
-			};
-			statsview::draw(frame, body, &view);
-		}
-		let text = match self.stats_view {
-			1 => "→ plan usage and history · ← local stats · f range · logs read every minute",
-			2 => "→ local stats · ← every model · plans refreshed every two minutes",
-			_ => "→ every model · ← plan usage and history · the same stats as the Studio's Stats tab",
+		let live = Live {
+			summaries: self.agents.as_deref(),
+			records: self.records.as_ref().map_or(&[][..], |(_, r)| r),
+			loaded: &self.snapshot.loaded,
+			limits: self.usage.as_deref(),
+			host: &self.host,
+			via: &self.host,
 		};
-		frame.render_widget(
-			Paragraph::new(Span::styled(text, Style::new().fg(GRAY))).alignment(Alignment::Center),
-			hint,
-		);
+		self.stats.draw(frame, area, &live);
 	}
 
 	/// The card for anything that opens a program: what it does and runs, whether it can, and live context.
@@ -1860,16 +1958,33 @@ fn help_lines() -> Vec<Line<'static>> {
 		Line::default(),
 		row(&["↑", "↓"], "move (j and k work too)"),
 		row(&["Enter"], "open the selected item"),
+		row(&["click"], "select an item; click it again to open it"),
 		row(
 			&["a…z", "1…9"],
 			"jump to an item and open it: each one's letter is on the menu's right edge",
 		),
 		row(&["o"], "switch local AI services on or off"),
-		row(
-			&["←", "→"],
-			"switch logs in Logs, local stats, agents and cloud plans in Stats, the model in Models",
-		),
+		row(&["←", "→", "wheel"], "switch logs in Logs, the model in Models"),
 		row(&["q", "Esc"], "quit"),
+		Line::default(),
+		section("IN THE STATS", String::new(), 0, YELLOW),
+		Line::default(),
+		row(&["Enter", "click"], "go in; Esc comes back to the menu"),
+		row(
+			&["click"],
+			"a number or a column to measure by it, a row to narrow everything to it",
+		),
+		row(
+			&["drag"],
+			"over the bars to pick a stretch of time; a click picks one bar",
+		),
+		row(&["wheel"], "scroll a table, or move the chart through time"),
+		row(&["right click"], "undo the last step (Backspace too)"),
+		row(&["1…4"], "usage, plans, local replies, sources"),
+		row(&["f", "[", "]"], "the range, the one before, the one after"),
+		row(&["m", "b"], "what is measured, and how much time one bar covers"),
+		row(&["p", "←", "→", "s"], "next pane, what a table lists, how it is sorted"),
+		row(&["x", "r"], "clear the filters, read everything again"),
 		Line::default(),
 		section("FROM A SHELL", String::new(), 0, YELLOW),
 		Line::default(),
@@ -1951,6 +2066,17 @@ fn hostname() -> String {
 		.unwrap_or_default()
 }
 
+fn open_terminal() -> DefaultTerminal {
+	let terminal = ratatui::init();
+	let _ = execute!(std::io::stdout(), EnableMouseCapture);
+	terminal
+}
+
+fn close_terminal() {
+	let _ = execute!(std::io::stdout(), DisableMouseCapture);
+	ratatui::restore();
+}
+
 fn main() -> std::io::Result<()> {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	match args.first().map(String::as_str) {
@@ -1963,6 +2089,7 @@ fn main() -> std::io::Result<()> {
 				"  ai-hub agents [--all]   AI CLIs installed here (--all: every known one): id, program, installed, aliases"
 			);
 			println!("  ai-hub --scan           read this machine's agent logs, save and print its summary as JSON");
+			println!("  ai-hub stats            print the usage of every app on every machine (stats --help)");
 			println!("  ai-hub config-env       print shell-quoted configuration for ai-cli and toggle");
 			println!("  ai-hub --version        print version");
 			return Ok(());
@@ -1997,6 +2124,21 @@ fn main() -> std::io::Result<()> {
 			println!("{}", serde_json::to_string(&mine).unwrap_or_default());
 			return Ok(());
 		}
+		Some("stats") => {
+			if args.iter().any(|a| a == "--help" || a == "-h") {
+				println!("{}", explorer::REPORT_HELP);
+				return Ok(());
+			}
+			let rows = agentstats::all_rows(&agentstats::scan(&hostname()), &stats::load());
+			match explorer::report(rows, &args[1..], Local::now().naive_local()) {
+				Ok(text) => _ = writeln!(std::io::stdout(), "{text}"),
+				Err(why) => {
+					eprintln!("{why}\n{}", explorer::REPORT_HELP);
+					std::process::exit(2);
+				}
+			}
+			return Ok(());
+		}
 		Some("config-env") => {
 			print!("{}", format_config_env(&config::load()));
 			return Ok(());
@@ -2007,12 +2149,18 @@ fn main() -> std::io::Result<()> {
 		}
 		None => {}
 	}
-	let mut terminal = ratatui::init();
+	// A crash must not leave the terminal reporting the mouse.
+	let hook = std::panic::take_hook();
+	std::panic::set_hook(Box::new(move |info| {
+		let _ = execute!(std::io::stdout(), DisableMouseCapture);
+		hook(info);
+	}));
+	let mut terminal = open_terminal();
 	let mut hub = Hub::new();
 	// Every opening refreshes this machine's summary, so synced stats stay current.
 	hub.want_agents();
 	let result = hub.run(&mut terminal);
-	ratatui::restore();
+	close_terminal();
 	result
 }
 

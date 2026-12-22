@@ -63,6 +63,9 @@ pub struct Config {
 	pub todo_command: Option<Vec<String>>,
 	/// Optional extra chat databases counted in Stats (SQLite with a `chat_messages` table).
 	pub extra_usage: Vec<ExtraUsage>,
+	/// Your own list prices for Stats, by model: US dollars per million tokens as
+	/// `[input, cache read, 5-minute cache write, 1-hour cache write, output]`.
+	pub prices: BTreeMap<String, crate::prices::Price>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]

@@ -1,15 +1,15 @@
-//! The stats screen, shared by Local AI Studio's Stats tab and ai-hub's Stats panel.
+//! Parts of the Stats screen that only show: the local model's replies, the plan limits, and how numbers are written.
 
 use std::collections::BTreeMap;
 
-use chrono::{Days, Local, NaiveDate, TimeZone, Timelike};
+use chrono::{Local, NaiveDate, TimeZone};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Bar, BarChart, BarGroup, Block, BorderType, Cell, Gauge, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Cell, Gauge, Paragraph, Row, Table};
+use unicode_width::UnicodeWidthStr;
 
-use crate::agentstats;
 use crate::md::{BLUE, DIM, GRAY, GREEN, PURPLE, RED, TEAL, TEXT, YELLOW};
 use crate::stats::{self, Record};
 use crate::usage;
@@ -109,32 +109,7 @@ fn cards(frame: &mut Frame, area: Rect, values: &[(&str, String)]) {
 	}
 }
 
-/// The last two weeks as bars, today in green.
-fn per_day(frame: &mut Frame, area: Rect, title: &str, count: impl Fn(NaiveDate) -> u64) {
-	let days = 14u64;
-	let today = Local::now().date_naive();
-	let bars: Vec<Bar> = (0..days)
-		.rev()
-		.map(|back| {
-			let date = today.checked_sub_days(Days::new(back)).unwrap_or(today);
-			Bar::default()
-				.value(count(date))
-				.label(Line::from(date.format("%d").to_string()))
-				.style(Style::new().fg(if back == 0 { GREEN } else { BLUE }))
-		})
-		.collect();
-	let bar_width = ((area.width.saturating_sub(2) / days as u16).saturating_sub(1)).clamp(1, 6);
-	let chart = BarChart::default()
-		.block(panel(title))
-		.bar_width(bar_width)
-		.bar_gap(1)
-		.value_style(Style::new().fg(Color::Black).bg(BLUE))
-		.label_style(Style::new().fg(GRAY))
-		.data(BarGroup::default().bars(&bars));
-	frame.render_widget(chart, area);
-}
-
-fn when(ts: i64) -> String {
+pub fn when(ts: i64) -> String {
 	Local
 		.timestamp_opt(ts, 0)
 		.single()
@@ -151,115 +126,6 @@ fn tilde(path: &std::path::Path) -> String {
 	}
 }
 
-/// Which machine each summary describes, how it got here and what was read on it.
-fn sources(summaries: &[agentstats::Summary], host: &str) -> Paragraph<'static> {
-	let lines: Vec<Line> = summaries
-		.iter()
-		.map(|s| {
-			let how = if !s.pulled_by.is_empty() {
-				format!("fetched over SSH by {}", s.pulled_by)
-			} else if s.host == host {
-				"this machine".to_string()
-			} else {
-				"synced from another machine".to_string()
-			};
-			let mut spans = vec![
-				Span::styled(s.host.clone(), Style::new().fg(TEAL).add_modifier(Modifier::BOLD)),
-				Span::styled(format!(" · {how}, read {} · ", when(s.scanned)), Style::new().fg(GRAY)),
-			];
-			if s.sources.is_empty() {
-				spans.push(Span::styled("no agent logs", Style::new().fg(DIM)));
-			}
-			// One entry per agent: its name, then every place it was read from.
-			let mut agents: Vec<&str> = Vec::new();
-			for source in &s.sources {
-				if !agents.contains(&source.agent.as_str()) {
-					agents.push(&source.agent);
-				}
-			}
-			for (i, agent) in agents.iter().enumerate() {
-				if i > 0 {
-					spans.push(Span::styled(" · ", Style::new().fg(GRAY)));
-				}
-				spans.push(Span::styled(format!("{agent} "), Style::new().fg(PURPLE)));
-				let places: Vec<String> = s
-					.sources
-					.iter()
-					.filter(|source| source.agent == *agent)
-					.map(|source| match source.files {
-						0 => source.place.clone(),
-						1 => format!("{} (1 log)", source.place),
-						n => format!("{} ({n} logs)", source.place),
-					})
-					.collect();
-				spans.push(Span::styled(places.join(", "), Style::new().fg(TEXT)));
-			}
-			Line::from(spans)
-		})
-		.collect();
-	Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel("Sources"))
-}
-
-/// The stretches of time the agents screen sums over, cycled with `f`.
-pub const RANGES: [&str; 6] = [
-	"last 24 hours",
-	"today",
-	"last 7 days",
-	"last 30 days",
-	"this month",
-	"all time",
-];
-
-/// Whether a row's hour falls in `RANGES[range]` as seen at `now`.
-pub fn in_range(r: &agentstats::Row, range: usize, now: chrono::NaiveDateTime) -> bool {
-	let Ok(day) = NaiveDate::parse_from_str(&r.day, "%Y-%m-%d") else {
-		return range >= RANGES.len() - 1;
-	};
-	let today = now.date();
-	let days_back = (today - day).num_days();
-	match range {
-		// The hour's bucket overlaps the last 24 hours.
-		0 => day
-			.and_hms_opt(u32::from(r.hour), 0, 0)
-			.is_some_and(|start| now - start < chrono::TimeDelta::hours(25)),
-		1 => day == today,
-		2 => days_back < 7,
-		3 => days_back < 30,
-		4 => r.day.get(..7) == Some(&today.format("%Y-%m").to_string()),
-		_ => true,
-	}
-}
-
-/// Bars with their own labels, the last one highlighted; values print compact so millions fit. Only the newest that
-/// fit two cells wide (labels like "14") are drawn.
-fn bars(frame: &mut Frame, area: Rect, title: &str, values: &[(String, u64)]) {
-	// Inside the borders each bar takes its width plus a one-cell gap.
-	let inner = area.width.saturating_sub(2);
-	let fit = ((inner + 1) / 3).max(1) as usize;
-	let values = &values[values.len().saturating_sub(fit)..];
-	let count = values.len().max(1) as u16;
-	let bars: Vec<Bar> = values
-		.iter()
-		.enumerate()
-		.map(|(i, (label, value))| {
-			Bar::default()
-				.value(*value)
-				.text_value(if *value == 0 { String::new() } else { compact(*value) })
-				.label(Line::from(label.clone()))
-				.style(Style::new().fg(if i + 1 == values.len() { GREEN } else { BLUE }))
-		})
-		.collect();
-	let bar_width = ((inner + 1) / count).saturating_sub(1).clamp(1, 6);
-	let chart = BarChart::default()
-		.block(panel(title))
-		.bar_width(bar_width)
-		.bar_gap(1)
-		.value_style(Style::new().fg(Color::Black).bg(BLUE))
-		.label_style(Style::new().fg(GRAY))
-		.data(BarGroup::default().bars(&bars));
-	frame.render_widget(chart, area);
-}
-
 /// A limit's percentage: whole numbers, with one decimal under 10 so 0.75% does not read as 1%.
 pub fn percent(p: f64) -> String {
 	if p < 10.0 && p.fract() != 0.0 {
@@ -270,7 +136,7 @@ pub fn percent(p: f64) -> String {
 }
 
 /// A path for a narrow column: under the home it starts with `~`, and a long one keeps its end.
-fn place(path: &str, width: usize) -> String {
+pub fn place(path: &str, width: usize) -> String {
 	if path.is_empty() {
 		return "(not recorded)".into();
 	}
@@ -284,242 +150,29 @@ fn place(path: &str, width: usize) -> String {
 	}
 }
 
-/// Every model in use on every machine over `RANGES[range]`: who used it (app, model), where (machine, folder) and
-/// how much. `summaries` is `None` while the first read runs.
-pub fn draw_agents(
-	frame: &mut Frame,
-	area: Rect,
-	summaries: Option<&[agentstats::Summary]>,
-	records: &[Record],
-	host: &str,
-	range: usize,
-) {
-	let all = agentstats::all_rows(summaries.unwrap_or_default(), records);
-	let now = Local::now().naive_local();
-	let rows: Vec<&agentstats::Row> = all.iter().filter(|r| in_range(r, range, now)).collect();
-	let span = RANGES[range.min(RANGES.len() - 1)];
-	let Some(summaries) = summaries.filter(|_| !rows.is_empty()) else {
-		let text = if summaries.is_none() {
-			"reading the agents' logs…".to_string()
-		} else {
-			format!("Nothing used in the {span} on any machine. f changes the range.")
-		};
-		frame.render_widget(
-			Paragraph::new(Span::styled(format!("  {text}"), Style::new().fg(GRAY))).block(panel("Agents")),
-			area,
-		);
-		return;
-	};
-	let mut by_agent: BTreeMap<(&str, &str), agentstats::Row> = BTreeMap::new();
-	let mut by_model: BTreeMap<&str, agentstats::Row> = BTreeMap::new();
-	let mut by_project: BTreeMap<(&str, &str), agentstats::Row> = BTreeMap::new();
-	let mut total = agentstats::Row::default();
-	for &r in &rows {
-		by_agent.entry((&r.agent, &r.host)).or_default().add(r);
-		if !r.model.is_empty() {
-			by_model.entry(&r.model).or_default().add(r);
-		}
-		by_project.entry((&r.project, &r.host)).or_default().add(r);
-		total.add(r);
-	}
-	// Most tokens first; apps that keep no token counts sort by prompts.
-	let heaviest = |r: &agentstats::Row| std::cmp::Reverse((r.input + r.output, r.prompts));
-	let mut agents: Vec<_> = by_agent.into_iter().collect();
-	agents.sort_by_key(|(_, r)| heaviest(r));
-	let mut projects: Vec<_> = by_project.into_iter().collect();
-	projects.sort_by_key(|(_, r)| heaviest(r));
-	let mut models: Vec<_> = by_model.into_iter().collect();
-	models.sort_by_key(|(_, r)| heaviest(r));
-	let sources = sources(summaries, host);
-	let sources_height = (sources.line_count(area.width.saturating_sub(2)) as u16).min(area.height / 6);
-	let [top, agents_area, bottom, sources_area] = Layout::vertical([
-		Constraint::Length(3),
-		Constraint::Length((agents.len() as u16 + 3).min(area.height / 3)),
-		Constraint::Min(7),
-		Constraint::Length(sources_height),
-	])
-	.areas(area);
-	frame.render_widget(sources, sources_area);
-	let from_cache = if total.input > 0 {
-		total.cached as f64 * 100.0 / total.input as f64
-	} else {
-		0.0
-	};
-	cards(
-		frame,
-		top,
-		&[
-			("Sessions", compact(total.sessions)),
-			("Prompts", compact(total.prompts)),
-			("Requests", compact(total.requests)),
-			("Tokens in", compact(total.input)),
-			("From cache", format!("{from_cache:.0}%")),
-			("Tokens out", compact(total.output)),
-			("Written", bytes(total.written)),
-		],
-	);
-	let header = |names: &[&'static str]| Row::new(names.iter().map(|n| Cell::from(*n))).style(Style::new().fg(GRAY));
-	// Cursor keeps no token counts, so its empty columns say so instead of showing 0.
-	let tokens = |r: &agentstats::Row, n: u64| {
-		if r.requests + r.input + r.output == 0 {
-			"—".to_string()
-		} else {
-			compact(n)
-		}
-	};
-	let agent_rows = agents.iter().map(|((agent, machine), r)| {
-		let mark = if *machine == host { " (this)" } else { "" };
-		Row::new(vec![
-			Cell::from(agent.to_string()).style(Style::new().fg(PURPLE)),
-			Cell::from(format!("{machine}{mark}")).style(Style::new().fg(TEAL)),
-			Cell::from(compact(r.sessions)),
-			Cell::from(compact(r.prompts)),
-			Cell::from(tokens(r, r.requests)),
-			Cell::from(tokens(r, r.input)),
-			Cell::from(tokens(r, r.output)),
-			Cell::from(written(r)),
-			Cell::from(when(r.last)).style(Style::new().fg(GRAY)),
-		])
-		.style(Style::new().fg(TEXT))
+/// How many lines the plan limits take, with or without the worked-out line under each.
+pub fn usage_height(rows: Option<&[usage::Row]>, paced: bool) -> u16 {
+	let lines = rows.map_or(1, |rows| {
+		let services = rows.chunk_by(|a, b| a.service == b.service).count();
+		rows.len() + services + rows.iter().filter(|r| paced && !r.pace.is_empty()).count()
 	});
-	let widths = [
-		Constraint::Min(12),
-		Constraint::Length(20),
-		Constraint::Length(9),
-		Constraint::Length(8),
-		Constraint::Length(9),
-		Constraint::Length(8),
-		Constraint::Length(8),
-		Constraint::Length(9),
-		Constraint::Length(13),
-	];
-	frame.render_widget(
-		Table::new(agent_rows, widths)
-			.header(header(&[
-				"App",
-				"Machine",
-				"Sessions",
-				"Prompts",
-				"Requests",
-				"In",
-				"Out",
-				"Written",
-				"last used",
-			]))
-			.block(panel(&format!("Who · {span} · f changes it"))),
-		agents_area,
-	);
-	// The chart needs room; on a narrow screen the two tables share the width.
-	let wide = bottom.width >= 120;
-	let parts: &[Constraint] = if wide {
-		&[
-			Constraint::Percentage(30),
-			Constraint::Percentage(45),
-			Constraint::Percentage(25),
-		]
-	} else {
-		&[Constraint::Percentage(45), Constraint::Percentage(55)]
-	};
-	let columns = Layout::horizontal(parts).split(bottom);
-	let model_rows = models.iter().map(|(model, r)| {
-		Row::new(vec![
-			Cell::from(model.to_string()).style(Style::new().fg(PURPLE)),
-			Cell::from(compact(r.requests)),
-			Cell::from(compact(r.input)),
-			Cell::from(compact(r.output)),
-		])
-		.style(Style::new().fg(TEXT))
-	});
-	let widths = [
-		Constraint::Min(12),
-		Constraint::Length(8),
-		Constraint::Length(7),
-		Constraint::Length(6),
-	];
-	frame.render_widget(
-		Table::new(model_rows, widths)
-			.header(header(&["Model", "Requests", "In", "Out"]))
-			.block(panel("Models")),
-		columns[0],
-	);
-	let name_width = (columns[1].width as usize)
-		.saturating_sub(2 + 12 + 7 + 7 + 6 + 4)
-		.max(12);
-	let project_rows = projects.iter().map(|((project, machine), r)| {
-		Row::new(vec![
-			Cell::from(place(project, name_width)).style(Style::new().fg(PURPLE)),
-			Cell::from(machine.to_string()).style(Style::new().fg(TEAL)),
-			Cell::from(compact(r.prompts)),
-			Cell::from(tokens(r, r.input)),
-			Cell::from(tokens(r, r.output)),
-		])
-		.style(Style::new().fg(TEXT))
-	});
-	let widths = [
-		Constraint::Min(12),
-		Constraint::Length(12),
-		Constraint::Length(7),
-		Constraint::Length(7),
-		Constraint::Length(6),
-	];
-	frame.render_widget(
-		Table::new(project_rows, widths)
-			.header(header(&["Where", "Machine", "Prompts", "In", "Out"]))
-			.block(panel("Where")),
-		columns[1],
-	);
-	if wide {
-		let used = |pick: &dyn Fn(&agentstats::Row) -> bool| {
-			all.iter().filter(|r| pick(r)).map(|r| r.input + r.output).sum::<u64>()
-		};
-		// A day or less reads per hour, longer stretches per day.
-		let values: Vec<(String, u64)> = if range <= 1 {
-			(0..24)
-				.rev()
-				.map(|back| {
-					let at = now - chrono::TimeDelta::hours(back);
-					let (day, hour) = (at.format("%Y-%m-%d").to_string(), at.hour() as u8);
-					(at.format("%H").to_string(), used(&|r| r.day == day && r.hour == hour))
-				})
-				.collect()
-		} else {
-			(0..14)
-				.rev()
-				.map(|back| {
-					let day = now.date().checked_sub_days(Days::new(back)).unwrap_or(now.date());
-					let key = day.format("%Y-%m-%d").to_string();
-					(day.format("%d").to_string(), used(&|r| r.day == key))
-				})
-				.collect()
-		};
-		let title = if range <= 1 {
-			"Tokens per hour"
-		} else {
-			"Tokens per day"
-		};
-		bars(frame, columns[2], title, &values);
-	}
+	lines as u16 + 2
 }
 
-/// Plan usage of the cloud agents (`None` while it is being fetched) above every model's usage per month.
-pub fn draw_usage(frame: &mut Frame, area: Rect, rows: Option<&[usage::Row]>, history: &[agentstats::Row]) {
+/// Plan usage of the cloud agents, `None` while it is being fetched. `back` colours a limit's line; returns where each
+/// one is.
+pub fn draw_usage(
+	frame: &mut Frame,
+	area: Rect,
+	rows: Option<&[usage::Row]>,
+	back: impl Fn(usize, Rect) -> Option<Color>,
+) -> Vec<(usize, Rect)> {
 	let block = panel("Cloud agents · plan usage");
-	let (live, paced) = rows.map_or((1, 0), |rows| {
-		let services = rows.windows(2).filter(|w| w[0].service != w[1].service).count() + 1;
-		(
-			rows.len() + services.min(rows.len()),
-			rows.iter().filter(|r| !r.pace.is_empty()).count(),
-		)
-	});
 	// On a short screen every limit stays visible and the worked-out lines under them give way.
-	let show_pace = live + paced + 2 <= area.height as usize;
-	let live = if show_pace { live + paced } else { live };
-	let [plans, months] = Layout::vertical([Constraint::Length(live as u16 + 2), Constraint::Min(0)]).areas(area);
-	if !history.is_empty() {
-		draw_history(frame, months, history);
-	}
-	let inner = block.inner(plans);
-	frame.render_widget(block, plans);
+	let show_pace = usage_height(rows, true) <= area.height;
+	let inner = block.inner(area);
+	let mut spots = Vec::new();
+	frame.render_widget(block, area);
 	let Some(rows) = rows else {
 		frame.render_widget(
 			Paragraph::new(Span::styled(
@@ -528,12 +181,12 @@ pub fn draw_usage(frame: &mut Frame, area: Rect, rows: Option<&[usage::Row]>, hi
 			)),
 			inner,
 		);
-		return;
+		return spots;
 	};
 	let mut y = inner.y;
 	let mut last = "";
-	for row in rows {
-		if y + 1 >= inner.y + inner.height {
+	for (i, row) in rows.iter().enumerate() {
+		if y + u16::from(row.service != last) >= inner.y + inner.height {
 			break;
 		}
 		if row.service != last {
@@ -543,24 +196,44 @@ pub fn draw_usage(frame: &mut Frame, area: Rect, rows: Option<&[usage::Row]>, hi
 				width: inner.width.saturating_sub(2),
 				height: 1,
 			};
+			let mut said = format!("  {}", row.read());
+			let from = format!("  from {}", usage::source(&row.service));
+			if row.service.width() + said.width() + from.width() <= title.width.into() {
+				said += &from;
+			}
 			frame.render_widget(
 				Paragraph::new(Line::from(vec![
-					Span::styled(row.service, Style::new().fg(PURPLE).add_modifier(Modifier::BOLD)),
-					Span::styled(format!("  from {}", usage::source(row.service)), Style::new().fg(GRAY)),
+					Span::styled(
+						row.service.clone(),
+						Style::new().fg(PURPLE).add_modifier(Modifier::BOLD),
+					),
+					Span::styled(said, Style::new().fg(GRAY)),
 				])),
 				title,
 			);
 			y += 1;
-			last = row.service;
+			last = &row.service;
 		}
+		let whole = Rect {
+			x: inner.x + 1,
+			y,
+			width: inner.width.saturating_sub(2),
+			height: (1 + u16::from(show_pace && !row.pace.is_empty())).min(inner.y + inner.height - y),
+		};
+		if let Some(colour) = back(i, whole) {
+			frame.buffer_mut().set_style(whole, Style::new().bg(colour));
+		}
+		spots.push((i, whole));
 		let line = Rect {
 			x: inner.x + 3,
 			y,
 			width: inner.width.saturating_sub(4),
 			height: 1,
 		};
+		// A narrow screen shortens the bar before the reset time.
+		let bar = (line.width.saturating_sub(18) / 3).clamp(8, 30);
 		let [name, gauge, detail] =
-			Layout::horizontal([Constraint::Length(18), Constraint::Length(30), Constraint::Min(10)]).areas(line);
+			Layout::horizontal([Constraint::Length(18), Constraint::Length(bar), Constraint::Min(10)]).areas(line);
 		frame.render_widget(
 			Paragraph::new(Span::styled(row.label.clone(), Style::new().fg(TEXT))),
 			name,
@@ -570,7 +243,8 @@ pub fn draw_usage(frame: &mut Frame, area: Rect, rows: Option<&[usage::Row]>, hi
 				let color = if p >= 90.0 {
 					RED
 				} else if p >= 70.0 {
-					YELLOW
+					// Dark enough for the white number on it.
+					Color::Rgb(176, 120, 0)
 				} else {
 					GREEN
 				};
@@ -604,82 +278,7 @@ pub fn draw_usage(frame: &mut Frame, area: Rect, rows: Option<&[usage::Row]>, hi
 			y += 1;
 		}
 	}
-}
-
-/// Bytes written, or — where the text went with logs deleted before bytes were counted.
-fn written(r: &agentstats::Row) -> String {
-	if r.written == 0 && r.requests > 0 {
-		"—".into()
-	} else {
-		bytes(r.written)
-	}
-}
-
-/// Every model's usage per month, newest first, with the apps that produced most of its output.
-fn draw_history(frame: &mut Frame, area: Rect, rows: &[agentstats::Row]) {
-	type Month<'a> = (agentstats::Row, BTreeMap<&'a str, u64>);
-	let mut months: BTreeMap<&str, Month> = BTreeMap::new();
-	let mut total: Month = Default::default();
-	for r in rows {
-		let Some(month) = r.day.get(..7) else { continue };
-		for (sum, by_app) in [months.entry(month).or_default(), &mut total] {
-			sum.add(r);
-			*by_app.entry(&r.agent).or_default() += r.output;
-		}
-	}
-	let line = |label: &str, (sum, by_app): &Month| {
-		let mut apps: Vec<(&&str, &u64)> = by_app.iter().filter(|(_, n)| **n > 0).collect();
-		apps.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-		let top: Vec<String> = apps
-			.iter()
-			.take(3)
-			.map(|(app, n)| format!("{app} {:.0}%", **n as f64 * 100.0 / sum.output.max(1) as f64))
-			.collect();
-		// Months whose transcripts are gone still have their prompts from the agents' history files.
-		let counted = sum.requests + sum.input + sum.output > 0;
-		let known = |text: String| if counted { text } else { "—".to_string() };
-		let cache = sum.cached as f64 * 100.0 / sum.input.max(1) as f64;
-		Row::new(vec![
-			Cell::from(label.to_string()).style(Style::new().fg(TEAL)),
-			Cell::from(compact(sum.prompts)),
-			Cell::from(known(compact(sum.requests))),
-			Cell::from(known(compact(sum.input))),
-			Cell::from(known(format!("{cache:.0}%"))),
-			Cell::from(known(compact(sum.output))),
-			Cell::from(if counted { written(sum) } else { "—".into() }),
-			Cell::from(top.join(" · ")).style(Style::new().fg(GRAY)),
-		])
-		.style(Style::new().fg(TEXT))
-	};
-	let mut lines = vec![line("all time", &total).style(Style::new().fg(TEXT).add_modifier(Modifier::BOLD))];
-	lines.extend(months.iter().rev().map(|(month, m)| line(month, m)));
-	let widths = [
-		Constraint::Length(9),
-		Constraint::Length(8),
-		Constraint::Length(9),
-		Constraint::Length(9),
-		Constraint::Length(6),
-		Constraint::Length(9),
-		Constraint::Length(9),
-		Constraint::Min(10),
-	];
-	let header = Row::new([
-		"Month",
-		"Prompts",
-		"Requests",
-		"In",
-		"Cache",
-		"Out",
-		"Written",
-		"most output from",
-	])
-	.style(Style::new().fg(GRAY));
-	frame.render_widget(
-		Table::new(lines, widths)
-			.header(header)
-			.block(panel("History · every model on every machine")),
-		area,
-	);
+	spots
 }
 
 /// Everything the stats screen shows, from wherever the caller got it.
@@ -689,32 +288,39 @@ pub struct View<'a> {
 	pub host: &'a str,
 	/// Where `loaded` was asked: this machine or the peer it borrows models from.
 	pub via: &'a str,
-	pub chart_title: &'a str,
 }
 
-pub fn draw(frame: &mut Frame, area: Rect, view: &View) {
+/// Draws the local model's replies; `scroll` moves the list of them and is kept within it, `back` colours a line of
+/// the tables. Returns where each model (true) and machine (false) stands.
+pub fn draw(
+	frame: &mut Frame,
+	area: Rect,
+	view: &View,
+	scroll: &mut usize,
+	back: impl Fn(Rect) -> Option<Color>,
+) -> Vec<(Rect, bool, String)> {
+	let mut spots = Vec::new();
 	let all = view.records;
 	let chats: Vec<&Record> = all.iter().filter(|r| r.is_chat()).collect();
 	if all.is_empty() {
 		let text = vec![
 			Line::default(),
-			Line::from(Span::styled("No replies recorded yet.", Style::new().fg(GRAY))).centered(),
+			Line::from(Span::styled(
+				"The local model gave no replies in this range.",
+				Style::new().fg(GRAY),
+			))
+			.centered(),
 			Line::from(Span::styled(
 				format!("Stats live in {}.", tilde(&stats::dir())),
 				Style::new().fg(DIM),
 			))
 			.centered(),
 		];
-		frame.render_widget(Paragraph::new(text).block(panel("Stats")), area);
-		return;
+		frame.render_widget(Paragraph::new(text).block(panel("Local replies")), area);
+		return spots;
 	}
-	let [cards_area, tables, chart, source] = Layout::vertical([
-		Constraint::Length(3),
-		Constraint::Min(8),
-		Constraint::Length(8),
-		Constraint::Length(1),
-	])
-	.areas(area);
+	let [cards_area, tables, source] =
+		Layout::vertical([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1)]).areas(area);
 	frame.render_widget(
 		Paragraph::new(Span::styled(
 			format!(
@@ -783,8 +389,23 @@ pub fn draw(frame: &mut Frame, area: Rect, view: &View) {
 			.block(panel("Models")),
 		models_area,
 	);
+	let line_of = |area: Rect, i: usize| {
+		Rect {
+			x: area.x + 1,
+			y: area.y + 2 + i as u16,
+			width: area.width.saturating_sub(2),
+			height: 1,
+		}
+		.intersection(Block::bordered().inner(area))
+	};
+	let models = by_model
+		.keys()
+		.enumerate()
+		.map(|(i, m)| (line_of(models_area, i), true, m.to_string()));
+	spots.extend(models);
 	let shown = recent_area.height.saturating_sub(3) as usize;
-	let rows = chats.iter().rev().take(shown).map(|r| {
+	*scroll = (*scroll).min(chats.len().saturating_sub(shown));
+	let rows = chats.iter().rev().skip(*scroll).take(shown).map(|r| {
 		let when = Local
 			.timestamp_opt(r.ts, 0)
 			.single()
@@ -853,6 +474,17 @@ pub fn draw(frame: &mut Frame, area: Rect, view: &View) {
 			.block(panel("Machines")),
 		hosts_area,
 	);
+	let hosts = by_host
+		.keys()
+		.enumerate()
+		.map(|(i, h)| (line_of(hosts_area, i), false, h.to_string()));
+	spots.extend(hosts);
+	spots.retain(|(spot, ..)| !spot.is_empty());
+	for (spot, ..) in &spots {
+		if let Some(colour) = back(*spot) {
+			frame.buffer_mut().set_style(*spot, Style::new().bg(colour));
+		}
+	}
 
 	type Lookup<'a> = (&'a str, u64, fn(u64) -> String);
 	let count = |kind: &str| all.iter().filter(|r| r.kind == kind).count() as u64;
@@ -932,38 +564,12 @@ pub fn draw(frame: &mut Frame, area: Rect, view: &View) {
 		Paragraph::new(loaded).block(panel(&format!("Loaded on {}", view.via))),
 		loaded_area,
 	);
-
-	per_day(frame, chart, view.chart_title, |date| {
-		chats.iter().filter(|r| day(r.ts) == date).count() as u64
-	});
+	spots
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn ranges_pick_the_right_hours() {
-		let now = NaiveDate::from_ymd_opt(2026, 11, 28)
-			.unwrap()
-			.and_hms_opt(14, 30, 0)
-			.unwrap();
-		let row = |day: &str, hour: u8| agentstats::Row {
-			day: day.into(),
-			hour,
-			..Default::default()
-		};
-		let ranges = |r: &agentstats::Row| (0..RANGES.len()).filter(|&i| in_range(r, i, now)).collect::<Vec<_>>();
-		assert_eq!(ranges(&row("2026-11-28", 9)), [0, 1, 2, 3, 4, 5]);
-		// Yesterday 14:00 is inside the last 24 hours, 13:00 is not.
-		assert_eq!(ranges(&row("2026-11-27", 14)), [0, 2, 3, 4, 5]);
-		assert_eq!(ranges(&row("2026-11-27", 13)), [2, 3, 4, 5]);
-		assert_eq!(ranges(&row("2026-11-22", 0)), [2, 3, 4, 5]);
-		assert_eq!(ranges(&row("2026-11-21", 23)), [3, 4, 5]);
-		assert_eq!(ranges(&row("2026-11-01", 0)), [3, 4, 5]);
-		assert_eq!(ranges(&row("2026-10-30", 0)), [3, 5]);
-		assert_eq!(ranges(&row("", 0)), [5]);
-	}
 
 	#[test]
 	fn compact_numbers() {

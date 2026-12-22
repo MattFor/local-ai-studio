@@ -4,7 +4,7 @@ Bug reports help as much as code. The issue forms ask for what is needed.
 
 ## Building
 
-Rust 1.88 or newer, and a Linux host.
+Rust 1.89 or newer, and a Linux host.
 
 ```sh
 cargo build

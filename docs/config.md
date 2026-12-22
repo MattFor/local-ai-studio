@@ -104,6 +104,16 @@ The bash command is appended as the last argument.
 
 The database must have a `chat_messages` table with `role`, `timestamp`, `session_id`, `metadata` and `content`. Assistant `metadata` may hold `model`, `input_tokens` and `output_tokens`.
 
+`prices` sets what a model's tokens cost, in US dollars per million: input, cache read, 5-minute cache write, 1-hour cache write, output. It adds to the built-in list and overrides it:
+
+```json
+{
+  "prices": {
+    "my-model": [1.0, 0.1, 1.25, 2.0, 5.0]
+  }
+}
+```
+
 Set `data_dir` when the files already live in another folder.
 
 ## Example

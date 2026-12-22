@@ -6,7 +6,7 @@
 
 A popup chat for local Ollama models, plus a terminal hub for AI services and coding-agent usage.
 
-![The popup answering a short bash question from a local Ollama model, with timing for the reply](docs/images/chat-answer.png)
+![A local model answers a bash question in the chat; the hub shows a week of coding-agent usage by app, one app's usage by project, and how much of each plan is left](docs/images/showcase.png)
 
 ## Features
 
@@ -14,8 +14,8 @@ A popup chat for local Ollama models, plus a terminal hub for AI services and co
 - Approval modes: Manual asks before changes, Auto asks before risky actions, Free for all skips prompts, Sandbox isolates commands.
 - Tools: the model can read the previous window, the selection, files, a program's accessibility text, and the web when SearXNG is up.
 - Agents sort files in one folder under `$HOME`. Nothing moves until you accept the plan.
-- Stats cover this app and installed coding-agent CLIs. Optional remotes and extra chat databases come from config.
-- `ai-hub` starts or stops Ollama, launches installed agent CLIs, and shows usage and plan limits.
+- See what every coding agent used, by model, project, session or hour, on all your machines. Click or drag to narrow it down.
+- `ai-hub` starts or stops Ollama, launches installed agent CLIs, and shows how much of each plan is left and when it runs out.
 
 ## Requirements
 
@@ -38,6 +38,7 @@ cd local-ai-studio
 local-ai-studio          # chat in this terminal
 local-ai-studio-toggle   # show, hide or start the popup
 ai-hub                   # hub menu
+ai-hub stats --by model  # usage of the last 30 days
 ai-cli help              # service and agent commands
 ai-cli on                # start Ollama
 ai-cli status            # services, tools and models

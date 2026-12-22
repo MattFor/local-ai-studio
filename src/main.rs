@@ -13,6 +13,7 @@ mod settings;
 mod tools;
 mod ui;
 
+use local_ai_studio::explorer::Stats;
 use local_ai_studio::{agentstats, config, md, stats, statsview, usage};
 
 use flate2::Compression;
@@ -29,9 +30,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
 	self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-	EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+	EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::layout::{Position, Rect};
 use serde_json::{Value, json};
 
 use agents::{Agents, Status};
@@ -158,10 +160,9 @@ pub struct App {
 	pub records: Vec<stats::Record>,
 	pub loaded: Vec<(String, u64, u64)>,
 	loaded_at: Option<Instant>,
-	/// Stats shows local replies, the cloud agents' own usage, or their plan limits.
-	pub stats_view: usize,
-	/// Which of `statsview::RANGES` the agents' usage covers.
-	pub stats_range: usize,
+	pub stats: Stats,
+	/// As last drawn: where each tab's name is.
+	pub tab_spots: [Rect; 3],
 	pub agent_usage: Option<Vec<agentstats::Summary>>,
 	agent_usage_asked: Option<Instant>,
 	pub usage: Option<Vec<usage::Row>>,
@@ -187,6 +188,8 @@ pub struct App {
 
 pub fn state_dir() -> PathBuf {
 	let base = std::env::var_os("XDG_STATE_HOME")
+		// The tests must not write into the user's own state.
+		.or_else(|| cfg!(test).then(|| std::env::temp_dir().join("las-test-state").into()))
 		.map(PathBuf::from)
 		.unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state"));
 	let dir = base.join("local-ai-studio");
@@ -241,8 +244,8 @@ impl App {
 			records: stats::load(),
 			loaded: Vec::new(),
 			loaded_at: None,
-			stats_view: 0,
-			stats_range: statsview::RANGES.len() - 1,
+			stats: Stats::default(),
+			tab_spots: [Rect::default(); 3],
 			agent_usage: None,
 			agent_usage_asked: None,
 			usage: None,
@@ -407,12 +410,11 @@ impl App {
 			{
 				self.flash(format!("Could not save chat history: {error}"));
 			}
-			// The usage view's history sums the same logs as the agents view.
-			if self.tab == 2 && self.stats_view > 0 {
+			if self.tab == 2 {
 				self.want_agent_usage();
-			}
-			if self.tab == 2 && self.stats_view == 2 {
-				self.want_usage();
+				if self.stats.wants_limits() {
+					self.want_usage();
+				}
 			}
 			// Redraw only when something changed or moves; an idle popup costs next to nothing.
 			let animating = self.busy()
@@ -426,7 +428,7 @@ impl App {
 					.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(5))
 				|| self.agents.lock().unwrap().iter().any(|a| a.status == Status::Working);
 			if self.dirty || animating {
-				terminal.draw(|frame| ui::draw(frame, &self))?;
+				terminal.draw(|frame| ui::draw(frame, &mut self))?;
 				self.dirty = false;
 			}
 			self.settle_blur();
@@ -437,16 +439,19 @@ impl App {
 			} else {
 				400
 			};
-			if event::poll(Duration::from_millis(wait))? {
+			let mut wait = Duration::from_millis(wait);
+			while event::poll(wait)? {
+				// A moving pointer sends far more than screens: everything that waits comes before the next draw.
+				wait = Duration::ZERO;
+				let event = event::read()?;
+				if let Event::Mouse(mouse) = event {
+					self.dirty |= self.mouse(mouse);
+					continue;
+				}
 				self.dirty = true;
-				match event::read()? {
+				match event {
 					Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
 					Event::Paste(text) => self.insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
-					Event::Mouse(mouse) => match mouse.kind {
-						MouseEventKind::ScrollUp => self.scroll(3),
-						MouseEventKind::ScrollDown => self.scroll(-3),
-						_ => {}
-					},
 					Event::FocusGained => {
 						self.focused = true;
 						self.focused_once = true;
@@ -474,6 +479,33 @@ impl App {
 			}
 		}
 		Ok(())
+	}
+
+	/// Handles the pointer; true when the screen changed.
+	fn mouse(&mut self, mouse: MouseEvent) -> bool {
+		let at = Position::new(mouse.column, mouse.row);
+		if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+			&& let Some(tab) = self.tab_spots.iter().position(|spot| spot.contains(at))
+		{
+			self.open_tab(tab);
+			return true;
+		}
+		match mouse.kind {
+			_ if self.tab == 2 => return self.stats.mouse(mouse),
+			MouseEventKind::ScrollUp => self.scroll(3),
+			MouseEventKind::ScrollDown => self.scroll(-3),
+			_ => return false,
+		}
+		true
+	}
+
+	fn open_tab(&mut self, tab: usize) {
+		self.tab = tab;
+		if tab == 2 {
+			self.records = stats::load();
+			self.stats.refresh(self.agent_usage.as_deref(), &self.records);
+			self.refresh_loaded();
+		}
 	}
 
 	/// Positive scrolls back in time (up), negative toward the newest output.
@@ -520,7 +552,11 @@ impl App {
 		let system = json!({ "role": "system", "content": self.system_prompt() });
 		let mut toolbox = self.toolbox(&endpoint);
 		std::thread::spawn(move || {
-			toolbox.vision = ollama::has_vision(&endpoint.base, &model);
+			let skills = ollama::skills(&endpoint.base, &model);
+			if !skills.tools {
+				return;
+			}
+			toolbox.vision = skills.vision;
 			chat::prewarm(&endpoint.base, &model, system, &toolbox);
 		});
 	}
@@ -645,11 +681,6 @@ impl App {
 		}
 	}
 
-	fn refresh_usage(&mut self) {
-		self.usage_asked = None;
-		self.want_usage();
-	}
-
 	fn handle(&mut self, event: AppEvent) {
 		match event {
 			AppEvent::Status(text) => self.status = text,
@@ -686,7 +717,10 @@ impl App {
 			}
 			AppEvent::Loaded(loaded) => self.loaded = loaded,
 			AppEvent::Usage(rows) => self.usage = Some(rows),
-			AppEvent::AgentUsage(rows) => self.agent_usage = Some(rows),
+			AppEvent::AgentUsage(rows) => {
+				self.stats.refresh(Some(&rows), &self.records);
+				self.agent_usage = Some(rows);
+			}
 			AppEvent::Spent(record) => self.record(*record),
 			AppEvent::AgentFinished(id) => self.agent_finished(id),
 			AppEvent::Confirm(id, question, answer) if id == self.generation => {
@@ -908,6 +942,7 @@ impl App {
 				.push(Message::new(Role::Notice, &format!("Could not save stats: {e}")));
 		}
 		self.records.push(record);
+		self.stats.refresh(self.agent_usage.as_deref(), &self.records);
 	}
 
 	fn agent_finished(&mut self, id: usize) {
@@ -1316,17 +1351,8 @@ impl App {
 					Self::hide();
 				}
 			}
-			KeyCode::Tab | KeyCode::BackTab => {
-				self.tab = if key.code == KeyCode::Tab {
-					(self.tab + 1) % 3
-				} else {
-					(self.tab + 2) % 3
-				};
-				if self.tab == 2 {
-					self.records = stats::load();
-					self.refresh_loaded();
-				}
-			}
+			KeyCode::Tab => self.open_tab((self.tab + 1) % 3),
+			KeyCode::BackTab => self.open_tab((self.tab + 2) % 3),
 			KeyCode::F(2) => {
 				self.settings.mode = self.settings.mode.next();
 				settings::save(&self.settings);
@@ -1406,16 +1432,14 @@ impl App {
 					context::open_url(url);
 				}
 			}
+			_ if self.tab == 2 => match key.code {
+				KeyCode::Char('r') => (self.agent_usage_asked, self.usage_asked) = (None, None),
+				_ if !ctrl && !alt => _ = self.stats.key(key.code),
+				_ => {}
+			},
 			KeyCode::PageUp => self.scroll(10),
 			KeyCode::PageDown => self.scroll(-10),
 			_ if self.tab == 1 => self.agent_key(key.code),
-			KeyCode::Char('c') if self.tab == 2 => self.stats_view = (self.stats_view + 1) % 3,
-			KeyCode::Char('r') if self.tab == 2 && self.stats_view == 1 => self.agent_usage_asked = None,
-			KeyCode::Char('f') if self.tab == 2 && self.stats_view == 1 => {
-				self.stats_range = (self.stats_range + 1) % statsview::RANGES.len();
-			}
-			KeyCode::Char('r') if self.tab == 2 && self.stats_view == 2 => self.refresh_usage(),
-			_ if self.tab == 2 => {}
 			KeyCode::Enter if alt => self.insert("\n"),
 			KeyCode::Enter => self.send(),
 			KeyCode::Char('u') if ctrl => {
@@ -1583,6 +1607,12 @@ fn main() -> std::io::Result<()> {
 		}
 		None => {}
 	}
+	// A crash must not leave the terminal reporting the mouse.
+	let hook = std::panic::take_hook();
+	std::panic::set_hook(Box::new(move |info| {
+		App::disable_terminal_modes();
+		hook(info);
+	}));
 	let mut terminal = ratatui::init();
 	App::enable_terminal_modes()?;
 	let result = App::new().run(&mut terminal);

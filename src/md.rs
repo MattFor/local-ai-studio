@@ -314,11 +314,8 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
 				body[..end].to_string(),
 				Style::new().fg(YELLOW).bg(CODE_BG),
 			)),
-			"**" => spans.push(Span::styled(
-				body[..end].to_string(),
-				base.fg(Color::White).add_modifier(Modifier::BOLD),
-			)),
-			"*" => spans.push(Span::styled(body[..end].to_string(), base.fg(LIGHT_BLUE))),
+			"**" => spans.extend(inline(&body[..end], base.fg(Color::White).add_modifier(Modifier::BOLD))),
+			"*" => spans.extend(inline(&body[..end], base.fg(LIGHT_BLUE))),
 			"[" => {
 				let label = &body[..end];
 				let url_start = end + 2;
@@ -768,6 +765,20 @@ mod tests {
 
 	fn plain(line: &Line) -> String {
 		line.spans.iter().map(|s| s.content.as_ref()).collect()
+	}
+
+	#[test]
+	fn code_inside_bold_loses_its_backticks() {
+		let text = |s: &str| {
+			inline(s, Style::new())
+				.iter()
+				.map(|s| s.content.to_string())
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(
+			text("**`set -e`** exits, *see `man`*"),
+			["set -e", " exits, ", "see ", "man"]
+		);
 	}
 
 	#[test]

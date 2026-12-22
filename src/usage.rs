@@ -1,5 +1,6 @@
 //! Plan usage of the cloud coding agents, read from what each one exposes on this machine.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -9,10 +10,12 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::stats;
+use crate::{agentstats, http, stats};
 
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 pub struct Row {
-	pub service: &'static str,
+	pub service: String,
 	pub label: String,
 	pub percent: Option<f64>,
 	pub detail: String,
@@ -22,22 +25,68 @@ pub struct Row {
 	pub window: i64,
 	/// What the numbers mean now: time left, pace, where the window ends up. Empty without a known window.
 	pub pace: String,
+	/// When the service gave this answer, unix seconds; 0 when it never did.
+	pub at: i64,
+	/// Why there is no newer answer.
+	#[serde(skip)]
+	pub note: String,
+	/// Every window of this limit seen so far, oldest first: when it resets and the highest percentage read in it.
+	#[serde(skip)]
+	pub windows: Vec<(i64, f64)>,
 }
 
-fn row(service: &'static str, label: impl Into<String>, percent: Option<f64>, detail: impl Into<String>) -> Row {
+impl Row {
+	/// How old the answer is, and why if there should be a newer one.
+	pub fn read(&self) -> String {
+		let age = match chrono::Utc::now().timestamp() - self.at {
+			_ if self.at == 0 => "never answered".into(),
+			..60 => "just read".into(),
+			age => format!("read {} ago", span(age)),
+		};
+		if self.note.is_empty() {
+			age
+		} else {
+			format!("{age} · {}", self.note)
+		}
+	}
+}
+
+/// Why a service gave no limits this time: what to show if there is no earlier answer, and how long it asks to be left
+/// alone, in seconds.
+pub struct Refused {
+	rows: Vec<Row>,
+	why: String,
+	wait: i64,
+}
+
+pub type Answer = Result<Vec<Row>, Refused>;
+
+fn refused(service: &str, label: &str, why: String, wait: i64) -> Answer {
+	Err(Refused {
+		rows: vec![row(service, label, None, why.clone())],
+		why,
+		wait,
+	})
+}
+
+fn row(service: &str, label: impl Into<String>, percent: Option<f64>, detail: impl Into<String>) -> Row {
 	Row {
-		service,
+		service: service.into(),
 		label: label.into(),
 		percent,
 		detail: detail.into(),
-		resets: 0,
-		window: 0,
-		pace: String::new(),
+		..Default::default()
 	}
 }
 
 fn when(iso: &str) -> String {
 	DateTime::parse_from_rfc3339(iso)
+		.map(|t| format!("resets {}", t.with_timezone(&Local).format("%a %d %b %H:%M")))
+		.unwrap_or_default()
+}
+
+fn resets_on(at: i64) -> String {
+	DateTime::from_timestamp(at, 0)
 		.map(|t| format!("resets {}", t.with_timezone(&Local).format("%a %d %b %H:%M")))
 		.unwrap_or_default()
 }
@@ -63,7 +112,7 @@ fn claude_logged_in() -> Option<bool> {
 	status["loggedIn"].as_bool()
 }
 
-pub(crate) fn claude() -> Vec<Row> {
+pub(crate) fn claude() -> Answer {
 	let config = claude_config();
 	let token = [config.join(".credentials.json"), config.join(".credentials")]
 		.into_iter()
@@ -74,7 +123,7 @@ pub(crate) fn claude() -> Vec<Row> {
 				.and_then(|value| value["claudeAiOauth"]["accessToken"].as_str().map(String::from))
 		});
 	let Some(token) = token else {
-		return match claude_logged_in() {
+		return Ok(match claude_logged_in() {
 			Some(true) => vec![row(
 				"Claude Code",
 				"signed in",
@@ -93,43 +142,36 @@ pub(crate) fn claude() -> Vec<Row> {
 				None,
 				"could not read Claude Code authentication",
 			)],
-		};
+		});
 	};
-	let response = ureq::AgentBuilder::new()
-		.timeout(Duration::from_secs(10))
-		.build()
+	let answer = http::within(Duration::from_secs(10))
 		.get("https://api.anthropic.com/api/oauth/usage")
-		.set("Authorization", &format!("Bearer {token}"))
-		.set("anthropic-beta", "oauth-2025-04-20")
+		.header("Authorization", format!("Bearer {token}"))
+		.header("anthropic-beta", "oauth-2025-04-20")
 		.call();
-	let usage = match response {
-		Ok(r) => r.into_json::<Value>().unwrap_or_default(),
-		Err(ureq::Error::Status(401, _)) => {
-			return if claude_logged_in() == Some(true) {
-				vec![row(
-					"Claude Code",
+	let usage = match http::json(answer) {
+		Ok(usage) => usage,
+		Err(e) if e.status == 401 => {
+			let (label, why) = if claude_logged_in() == Some(true) {
+				(
 					"signed in · usage unavailable",
-					None,
-					"Claude Code is signed in, but its usage token needs refreshing",
-				)]
+					"its usage token needs refreshing; Claude Code does that when it runs",
+				)
 			} else {
-				vec![row(
-					"Claude Code",
-					"login expired",
-					None,
-					"open Claude Code to refresh its login",
-				)]
+				("login expired", "open Claude Code to refresh its login")
 			};
+			return refused("Claude Code", label, why.into(), 0);
 		}
 		Err(e) => {
-			let detail = match e {
-				ureq::Error::Status(429, _) => "Claude usage service rate limited this request".to_string(),
-				other => other.to_string(),
+			let why = match e.status {
+				429 => "the usage service is limiting requests".to_string(),
+				0 => e.text,
+				status => format!("the usage service answered HTTP {status}"),
 			};
-			return vec![row("Claude Code", "signed in · usage unavailable", None, detail)];
+			return refused("Claude Code", "signed in · usage unavailable", why, e.retry_after);
 		}
 	};
-	claude_rows(&usage)
+	Ok(claude_rows(&usage))
 }
 
 fn claude_rows(usage: &Value) -> Vec<Row> {
@@ -235,7 +277,7 @@ fn window_label(seconds: i64) -> String {
 }
 
 /// Asks ChatGPT live with the login Codex keeps; its session logs only hold whatever this machine last saw.
-pub(crate) fn codex() -> Vec<Row> {
+pub(crate) fn codex() -> Answer {
 	let codex_home = std::env::var_os("CODEX_HOME")
 		.map(PathBuf::from)
 		.unwrap_or_else(|| home().join(".codex"));
@@ -245,31 +287,36 @@ pub(crate) fn codex() -> Vec<Row> {
 		.map(|auth| auth["tokens"].clone())
 		.filter(|tokens| tokens["access_token"].is_string());
 	let Some(tokens) = tokens else {
-		return vec![row(
+		return Ok(vec![row(
 			"Codex",
 			"not signed in",
 			None,
 			"Codex has no ChatGPT login on this machine",
-		)];
+		)]);
 	};
-	let response = ureq::AgentBuilder::new()
-		.timeout(Duration::from_secs(10))
-		.build()
+	let answer = http::within(Duration::from_secs(10))
 		.get("https://chatgpt.com/backend-api/wham/usage")
-		.set(
+		.header(
 			"Authorization",
-			&format!("Bearer {}", tokens["access_token"].as_str().unwrap_or("")),
+			format!("Bearer {}", tokens["access_token"].as_str().unwrap_or("")),
 		)
-		.set("ChatGPT-Account-Id", tokens["account_id"].as_str().unwrap_or(""))
+		.header("ChatGPT-Account-Id", tokens["account_id"].as_str().unwrap_or(""))
 		.call();
-	let usage = match response {
-		Ok(r) => r.into_json::<Value>().unwrap_or_default(),
-		Err(ureq::Error::Status(401, _)) => {
-			return vec![row("Codex", "login expired", None, "open Codex to refresh its login")];
+	let usage = match http::json(answer) {
+		Ok(usage) => usage,
+		Err(e) if e.status == 401 => {
+			return refused("Codex", "login expired", "open Codex to refresh its login".into(), 0);
 		}
-		Err(e) => return vec![row("Codex", "usage unavailable", None, e.to_string())],
+		Err(e) => {
+			let why = if e.status > 0 {
+				format!("the usage service answered HTTP {}", e.status)
+			} else {
+				e.text
+			};
+			return refused("Codex", "usage unavailable", why, e.retry_after);
+		}
 	};
-	codex_rows(&usage)
+	Ok(codex_rows(&usage))
 }
 
 fn codex_rows(usage: &Value) -> Vec<Row> {
@@ -286,11 +333,7 @@ fn codex_rows(usage: &Value) -> Vec<Row> {
 		let label = window["limit_window_seconds"]
 			.as_i64()
 			.map_or_else(|| fallback.to_string(), window_label);
-		let reset = window["reset_at"]
-			.as_i64()
-			.and_then(|t| DateTime::from_timestamp(t, 0))
-			.map(|t| format!("resets {}", t.with_timezone(&Local).format("%a %d %b %H:%M")))
-			.unwrap_or_default();
+		let reset = window["reset_at"].as_i64().map(resets_on).unwrap_or_default();
 		let detail = match (plan.is_empty(), reset.is_empty()) {
 			(true, _) => reset,
 			(false, true) => format!("plan {plan}"),
@@ -377,7 +420,7 @@ fn codex_rows(usage: &Value) -> Vec<Row> {
 	}
 }
 
-pub(crate) fn copilot() -> Vec<Row> {
+pub(crate) fn copilot() -> Answer {
 	let out = Command::new("gh")
 		.args(["api", "/copilot_internal/user"])
 		.stdin(Stdio::null())
@@ -388,7 +431,8 @@ pub(crate) fn copilot() -> Vec<Row> {
 		.filter(|o| o.status.success())
 		.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
 	else {
-		return vec![row("Copilot", "unavailable", None, "needs gh signed in to GitHub")];
+		let why = "gh gave no answer; it needs to be signed in to GitHub";
+		return refused("Copilot", "unavailable", why.into(), 0);
 	};
 	let date = user["quota_reset_date"].as_str().unwrap_or("");
 	let reset = if date.is_empty() {
@@ -444,10 +488,10 @@ pub(crate) fn copilot() -> Vec<Row> {
 	if let Some(plan) = user["access_type_sku"].as_str().or(user["copilot_plan"].as_str()) {
 		rows.push(row("Copilot", "plan", None, plan.replace('_', " ")));
 	}
-	rows
+	Ok(rows)
 }
 
-pub(crate) fn cursor() -> Vec<Row> {
+pub(crate) fn cursor() -> Answer {
 	let about = Command::new("agent")
 		.args(["about", "--format", "json"])
 		.stdin(Stdio::null())
@@ -456,7 +500,10 @@ pub(crate) fn cursor() -> Vec<Row> {
 		.ok()
 		.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
 		.unwrap_or_default();
-	match about["subscriptionTier"].as_str() {
+	if about.is_null() {
+		return refused("Cursor", "plan", "agent gave no answer".into(), 0);
+	}
+	Ok(match about["subscriptionTier"].as_str() {
 		// Its usage API wants requests signed with the key the CLI keeps in the system keyring.
 		Some(tier) => vec![row(
 			"Cursor",
@@ -465,7 +512,7 @@ pub(crate) fn cursor() -> Vec<Row> {
 			"usage and limits only on cursor.com/dashboard",
 		)],
 		None => vec![row("Cursor", "not signed in", None, "run agent login")],
-	}
+	})
 }
 
 /// Vibe's app server over stdin/stdout, JSON-RPC one message per line; killed when dropped.
@@ -541,7 +588,7 @@ impl Drop for VibeServer {
 
 /// Vibe's monthly budget, through its own app server, which holds the login and refreshes it. The session it opens
 /// is the throwaway kind, which Vibe neither saves nor counts.
-pub(crate) fn vibe() -> Vec<Row> {
+pub(crate) fn vibe() -> Answer {
 	let account = VibeServer::start().and_then(|mut server| {
 		let start = serde_json::json!({"agentConfig": {"cwd": std::env::temp_dir()}, "kind": "ephemeral"});
 		let session = server.call("session/start", start)?["state"]["session"]["id"]
@@ -549,13 +596,17 @@ pub(crate) fn vibe() -> Vec<Row> {
 			.to_string();
 		Some(server.call("account/read", serde_json::json!({"sessionId": session}))?["account"].clone())
 	});
-	vibe_rows(account.as_ref())
+	match account.filter(Value::is_object) {
+		Some(account) => Ok(vibe_rows(&account)),
+		None => Err(Refused {
+			rows: vibe_cached_plan(),
+			why: "Vibe's app server did not answer".into(),
+			wait: 0,
+		}),
+	}
 }
 
-fn vibe_rows(account: Option<&Value>) -> Vec<Row> {
-	let Some(account) = account.filter(|a| a.is_object()) else {
-		return vibe_cached_plan();
-	};
+fn vibe_rows(account: &Value) -> Vec<Row> {
 	let plan = account["plan"]["title"]
 		.as_str()
 		.or(account["plan"]["name"].as_str())
@@ -616,7 +667,7 @@ fn vibe_cached_plan() -> Vec<Row> {
 }
 
 /// Antigravity's model quota and AI credits, from its own `/usage` and `/credits` commands (no model call).
-pub(crate) fn antigravity() -> Vec<Row> {
+pub(crate) fn antigravity() -> Answer {
 	let ask = |command: &str| {
 		Command::new("agy")
 			.args(["-p", command, "--output-format", "json"])
@@ -629,13 +680,13 @@ pub(crate) fn antigravity() -> Vec<Row> {
 			.map(|v| v["command"]["data"].clone())
 	};
 	let Some(usage) = ask("/usage") else {
-		return vec![row("Antigravity", "quota", None, "agy did not answer /usage")];
+		return refused("Antigravity", "quota", "agy did not answer /usage".into(), 0);
 	};
 	let mut rows = antigravity_rows(&usage);
 	if let Some(left) = ask("/credits").and_then(|c| c["remaining_credits"].as_f64()) {
 		rows.push(row("Antigravity", "AI credits", None, format!("{left:.0} left")));
 	}
-	rows
+	Ok(rows)
 }
 
 fn antigravity_rows(usage: &Value) -> Vec<Row> {
@@ -690,26 +741,141 @@ pub fn source(service: &str) -> &'static str {
 		.unwrap_or("nothing on this machine reports this CLI's limits")
 }
 
-/// Plan limits of every CLI used here, each with its pace worked out; a CLI with no known limits says so.
+/// A service's last good answer, shared by both programs and kept over restarts.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+struct Kept {
+	/// When it answered; 0 when it never did.
+	at: i64,
+	/// Not to be asked again before this.
+	next: i64,
+	/// Why the last request gave nothing.
+	why: String,
+	rows: Vec<Row>,
+}
+
+/// How long an answer stays good, in seconds: the hub and the Studio may both be open.
+const FRESH: i64 = 100;
+
+/// What is known of a service after asking it.
+fn settle(kept: Option<Kept>, answer: Answer, now: i64) -> Kept {
+	match answer {
+		Ok(rows) => Kept {
+			at: now,
+			next: now + FRESH,
+			why: String::new(),
+			rows,
+		},
+		Err(no) => {
+			let known = kept.filter(|k| k.at > 0);
+			Kept {
+				next: now + no.wait.max(FRESH),
+				why: no.why,
+				at: known.as_ref().map_or(0, |k| k.at),
+				rows: known.map_or(no.rows, |k| k.rows),
+			}
+		}
+	}
+}
+
+/// Brings a refused service's limits up to the newest readings any machine has on file, if they are newer: limits
+/// belong to the account, not to the machine.
+fn catch_up(kept: &mut Kept, past: &[Reading], service: &str) {
+	let mine: Vec<&Reading> = past.iter().filter(|r| r.service == service).collect();
+	let Some(at) = mine.iter().map(|r| r.ts).max().filter(|at| *at > kept.at) else {
+		return;
+	};
+	let mut latest: BTreeMap<&str, &Reading> = BTreeMap::new();
+	for r in mine {
+		let known = latest.entry(&r.label).or_insert(r);
+		if r.ts >= known.ts {
+			*known = r;
+		}
+	}
+	// A limit that was over by then is one the service no longer has.
+	latest.retain(|_, r| r.resets > at);
+	if latest.is_empty() {
+		return;
+	}
+	if kept.at == 0 {
+		kept.rows.clear();
+	}
+	kept.at = at;
+	for r in latest.into_values() {
+		let new = row(service, &r.label, Some(r.percent), resets_on(r.resets));
+		match kept.rows.iter_mut().find(|known| known.label == r.label) {
+			Some(known) => (known.percent, known.detail, known.resets) = (new.percent, new.detail, r.resets),
+			None => kept.rows.push(Row {
+				resets: r.resets,
+				..new
+			}),
+		}
+	}
+}
+
+/// Its rows as they stand now.
+fn standing(kept: &Kept, now: i64) -> Vec<Row> {
+	let mut rows = kept.rows.clone();
+	for row in &mut rows {
+		row.at = kept.at;
+		if !kept.why.is_empty() {
+			let next = DateTime::from_timestamp(kept.next, 0).map(|t| t.with_timezone(&Local).format("%H:%M"));
+			let next = next.map_or(String::new(), |t| t.to_string());
+			// The rows of a service that never answered give the reason themselves.
+			row.note = match kept.at {
+				0 => format!("next try {next}"),
+				_ => format!("{}, next try {next}", kept.why),
+			};
+		}
+		if row.resets > 0 && row.resets <= now {
+			row.percent = None;
+			row.detail = "started over since it was read".into();
+		}
+		row.pace = row
+			.percent
+			.map(|p| pace(p, row.resets, row.window, kept.at, now))
+			.unwrap_or_default();
+	}
+	rows
+}
+
+/// Plan limits of every CLI used here, each with its pace worked out; a CLI with no known limits says so. A service is
+/// asked at most every `FRESH` seconds and never before the time it named itself.
 pub fn fetch() -> Vec<Row> {
+	let path = agentstats::state().join("plans.json");
+	// Whoever comes second waits and then finds the first one's answers.
+	let _alone = agentstats::lock(&path);
+	let mut known: BTreeMap<String, Kept> = std::fs::read(&path)
+		.ok()
+		.and_then(|bytes| serde_json::from_slice(&bytes).ok())
+		.unwrap_or_default();
+	let now = chrono::Utc::now().timestamp();
 	let parts: Vec<_> = crate::clis::present()
 		.into_iter()
 		.map(|cli| {
-			std::thread::spawn(move || match cli.plan {
-				Some((read, _)) => read(),
-				None => vec![row(cli.name, "limits", None, "this CLI reports no plan limits")],
+			let kept = known.remove(cli.name);
+			std::thread::spawn(move || {
+				let state = match (cli.plan, kept) {
+					(None, _) => Kept {
+						at: now,
+						rows: vec![row(cli.name, "limits", None, "this CLI reports no plan limits")],
+						..Default::default()
+					},
+					(_, Some(kept)) if now < kept.next => kept,
+					(Some((read, _)), kept) => settle(kept, read(), now),
+				};
+				(cli.name.to_string(), state)
 			})
 		})
 		.collect();
-	let mut rows: Vec<Row> = parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect();
-	let now = chrono::Utc::now().timestamp();
-	for row in &mut rows {
-		row.pace = row
-			.percent
-			.map(|p| pace(p, row.resets, row.window, now))
-			.unwrap_or_default();
+	let mut states: Vec<(String, Kept)> = parts.into_iter().filter_map(|p| p.join().ok()).collect();
+	let past = readings();
+	for (service, kept) in states.iter_mut().filter(|(_, kept)| !kept.why.is_empty()) {
+		catch_up(kept, &past, service);
 	}
-	remember(&mut rows);
+	let mut rows: Vec<Row> = states.iter().flat_map(|(_, kept)| standing(kept, now)).collect();
+	agentstats::write_atomic(&path, &states.into_iter().collect::<BTreeMap<_, _>>());
+	remember(&mut rows, &past, now);
 	rows
 }
 
@@ -734,8 +900,8 @@ fn rate_text(x: f64) -> String {
 
 /// A limit's state in words, most useful first so a narrow screen cuts the least: what is left, where the rate so
 /// far ends the window (and when it runs out if sooner), the countdown, how much of the window is gone. The rate is
-/// the average over the window so far, so a burst early in a long window reads as a steep pace.
-fn pace(percent: f64, resets: i64, window: i64, now: i64) -> String {
+/// the average over the window until `read`, so a burst early in a long window reads as a steep pace.
+fn pace(percent: f64, resets: i64, window: i64, read: i64, now: i64) -> String {
 	let left = resets - now;
 	if resets == 0 || left <= 0 {
 		return String::new();
@@ -750,8 +916,9 @@ fn pace(percent: f64, resets: i64, window: i64, now: i64) -> String {
 		return format!("{remaining} · used up · {countdown}");
 	}
 	let share = gone as f64 / window as f64;
+	let known_for = gone - (now - read);
 	// Right after a reset a few requests extrapolate to nonsense.
-	if share < 0.1 {
+	if (known_for as f64) < window as f64 * 0.1 {
 		return format!(
 			"{remaining} · {countdown} · {:.0}% of window gone, too early to project",
 			share * 100.0
@@ -763,10 +930,10 @@ fn pace(percent: f64, resets: i64, window: i64, now: i64) -> String {
 	} else {
 		("day", 86_400.0)
 	};
-	let rate = percent / gone as f64;
-	let projected = percent + rate * left as f64;
+	let rate = percent / known_for as f64;
+	let projected = percent + rate * (resets - read) as f64;
 	let outlook = if projected > 100.0 {
-		let out = now + ((100.0 - percent) / rate) as i64;
+		let out = read + ((100.0 - percent) / rate) as i64;
 		let at = DateTime::from_timestamp(out, 0).map(|t| t.with_timezone(&Local).format("%a %H:%M").to_string());
 		format!("runs out {} ({} early)", at.unwrap_or_default(), span(resets - out))
 	} else {
@@ -792,10 +959,9 @@ struct Reading {
 /// Reset times this close are one window: the API's jitter by a second, real windows are hours apart.
 const SAME_WINDOW: i64 = 3600;
 
-/// Keeps every limit that moved in `stats/plans/<host>.jsonl` and tells each row how full its earlier windows got.
-fn remember(rows: &mut [Row]) {
-	let dir = stats::dir().join("plans");
-	let past: Vec<Reading> = std::fs::read_dir(&dir)
+/// Every machine's readings.
+fn readings() -> Vec<Reading> {
+	std::fs::read_dir(stats::dir().join("plans"))
 		.into_iter()
 		.flatten()
 		.flatten()
@@ -805,15 +971,20 @@ fn remember(rows: &mut [Row]) {
 				.filter_map(|l| serde_json::from_str(l).ok())
 				.collect::<Vec<Reading>>()
 		})
-		.collect();
+		.collect()
+}
+
+/// Keeps every limit that moved in `stats/plans/<host>.jsonl` and tells each row how full its windows got.
+fn remember(rows: &mut [Row], past: &[Reading], asked: i64) {
+	let dir = stats::dir().join("plans");
 	let mut moved = String::new();
 	for row in rows.iter_mut() {
 		let Some(percent) = row.percent.filter(|_| row.resets > 0) else {
 			continue;
 		};
 		let now = Reading {
-			ts: chrono::Utc::now().timestamp(),
-			service: row.service.into(),
+			ts: row.at,
+			service: row.service.clone(),
 			label: row.label.clone(),
 			resets: row.resets,
 			percent,
@@ -822,10 +993,12 @@ fn remember(rows: &mut [Row]) {
 			.iter()
 			.filter(|r| r.service == now.service && r.label == now.label)
 			.max_by_key(|r| r.ts);
-		if last.is_none_or(|l| (l.resets - now.resets).abs() >= SAME_WINDOW || l.percent != percent) {
+		let changed = last.is_none_or(|l| (l.resets - now.resets).abs() >= SAME_WINDOW || l.percent != percent);
+		if row.at == asked && changed {
 			moved += &(serde_json::to_string(&now).unwrap_or_default() + "\n");
 		}
-		let before = earlier(&past, &now);
+		row.windows = windows(past, &now);
+		let before = earlier(&row.windows, row.resets);
 		if !before.is_empty() {
 			row.detail = format!("{} · before {before}", row.detail);
 		}
@@ -840,12 +1013,12 @@ fn remember(rows: &mut [Row]) {
 	}
 }
 
-/// The peak of each of the limit's last three earlier windows, oldest first, e.g. "64 88 100%".
-fn earlier(past: &[Reading], now: &Reading) -> String {
+/// The limit's windows, oldest first: when each resets and the highest percentage read in it.
+fn windows(past: &[Reading], now: &Reading) -> Vec<(i64, f64)> {
 	let mut mine: Vec<&Reading> = past
 		.iter()
 		.filter(|r| r.service == now.service && r.label == now.label)
-		.filter(|r| (r.resets - now.resets).abs() >= SAME_WINDOW)
+		.chain([now])
 		.collect();
 	mine.sort_by_key(|r| r.resets);
 	let mut peaks: Vec<(i64, f64)> = Vec::new();
@@ -855,6 +1028,12 @@ fn earlier(past: &[Reading], now: &Reading) -> String {
 			_ => peaks.push((r.resets, r.percent)),
 		}
 	}
+	peaks
+}
+
+/// The peaks of the last three windows before the one that ends at `resets`, e.g. "64 88 100%".
+fn earlier(windows: &[(i64, f64)], resets: i64) -> String {
+	let peaks: Vec<_> = windows.iter().filter(|(end, _)| resets - end >= SAME_WINDOW).collect();
 	let shown: Vec<String> = peaks[peaks.len().saturating_sub(3)..]
 		.iter()
 		.map(|(_, peak)| format!("{peak:.0}"))
@@ -974,7 +1153,7 @@ mod tests {
 			"plan": { "kind": "chat", "name": "INDIVIDUAL", "title": "Pro" },
 			"budget": { "usagePercentage": 0.75, "resetAt": "2026-12-01T00:00:00Z", "paygEnabled": false },
 		});
-		let rows = vibe_rows(Some(&account));
+		let rows = vibe_rows(&account);
 		assert_eq!(rows[0].label, "monthly budget");
 		assert_eq!(rows[0].percent, Some(0.75));
 		// November has 30 days.
@@ -1010,8 +1189,59 @@ mod tests {
 			},
 		];
 		let now = reading(5, 0, 20.0);
-		assert_eq!(earlier(&past, &now), "30 64 100%");
-		assert_eq!(earlier(&past[..1], &reading(1, -1, 50.0)), "");
+		let all = windows(&past, &now);
+		assert_eq!(all.last().map(|w| w.1), Some(20.0));
+		assert_eq!(earlier(&all, now.resets), "30 64 100%");
+		let same = reading(1, -1, 50.0);
+		assert_eq!(earlier(&windows(&past[..1], &same), same.resets), "");
+	}
+
+	#[test]
+	fn a_refusal_keeps_the_last_answer_and_waits() {
+		let limit = Row {
+			resets: 5000,
+			window: 5000,
+			..row("Claude Code", "5-hour window", Some(40.0), "")
+		};
+		let good = settle(None, Ok(vec![limit]), 1000);
+		let no = refused("Claude Code", "usage unavailable", "limited".into(), 3000);
+		let kept = settle(Some(good), no, 2000);
+		assert_eq!((kept.at, kept.next), (1000, 5000));
+		let rows = standing(&kept, 2000);
+		assert_eq!((rows[0].percent, rows[0].at), (Some(40.0), 1000));
+		assert!(rows[0].note.starts_with("limited, next try "));
+		// 40% in the 1000 s before it was read, whatever the time is now.
+		assert!(rows[0].pace.contains("→ 200% at reset"), "{}", rows[0].pace);
+		// Once the window is over its percentage means nothing.
+		assert_eq!(standing(&kept, 5000)[0].percent, None);
+		// Another machine's newer reading of the same account stands in, without the limits that are gone.
+		let mut kept = kept;
+		let seen = |ts, label: &str, resets, percent| Reading {
+			ts,
+			service: "Claude Code".into(),
+			label: label.into(),
+			resets,
+			percent,
+		};
+		let past = [
+			seen(1500, "weekly", 9000, 60.0),
+			seen(1800, "weekly", 9000, 70.0),
+			seen(900, "old limit", 1000, 100.0),
+		];
+		catch_up(&mut kept, &past, "Claude Code");
+		let rows = standing(&kept, 2000);
+		assert_eq!(
+			(rows.len(), rows[0].percent, rows[1].percent),
+			(2, Some(40.0), Some(70.0))
+		);
+		assert_eq!((rows[1].at, kept.next), (1800, 5000));
+		// A limit it already had keeps its window, and so its pace.
+		catch_up(&mut kept, &[seen(1900, "5-hour window", 5000, 45.0)], "Claude Code");
+		assert!(standing(&kept, 2000)[0].pace.starts_with("55% left · "));
+		assert_eq!((kept.rows[0].window, kept.rows.len()), (5000, 2));
+		// With nothing kept the reason itself shows.
+		let nothing = settle(None, refused("Codex", "login expired", "open Codex".into(), 0), 2000);
+		assert_eq!((nothing.at, nothing.rows[0].label.as_str()), (0, "login expired"));
 	}
 
 	#[test]
@@ -1019,20 +1249,20 @@ mod tests {
 		const H: i64 = 3600;
 		// 5-hour window, 2 hours in, 40% used: 20%/h leads to 100% exactly at the reset.
 		assert_eq!(
-			pace(40.0, 3 * H, 5 * H, 0),
+			pace(40.0, 3 * H, 5 * H, 0, 0),
 			"60% left · 20.0%/h → 100% at reset · room for 20.0%/h · resets in 3h 0m · 40% of window gone"
 		);
 		// 1 hour in, 50% used: out after one more hour, two hours before the reset.
-		assert!(pace(50.0, 4 * H, 5 * H, 0).contains("→ 250% at reset · runs out "));
-		assert!(pace(50.0, 4 * H, 5 * H, 0).contains("(3h 0m early) · resets in 4h 0m"));
-		assert_eq!(pace(100.0, H, 5 * H, 0), "0% left · used up · resets in 1h 0m");
+		assert!(pace(50.0, 4 * H, 5 * H, 0, 0).contains("→ 250% at reset · runs out "));
+		assert!(pace(50.0, 4 * H, 5 * H, 0, 0).contains("(3h 0m early) · resets in 4h 0m"));
+		assert_eq!(pace(100.0, H, 5 * H, 0, 0), "0% left · used up · resets in 1h 0m");
 		assert_eq!(
-			pace(1.0, 30 * 86_400 - H, 30 * 86_400, 0),
+			pace(1.0, 30 * 86_400 - H, 30 * 86_400, 0, 0),
 			"99% left · resets in 29d 23h · 0% of window gone, too early to project"
 		);
 		// No window length: only what is left and when it resets.
-		assert_eq!(pace(10.0, 2 * 86_400 + H, 0, 0), "90% left · resets in 2d 1h");
-		assert_eq!(pace(10.0, 0, 5 * H, 0), "");
+		assert_eq!(pace(10.0, 2 * 86_400 + H, 0, 0, 0), "90% left · resets in 2d 1h");
+		assert_eq!(pace(10.0, 0, 5 * H, 0, 0), "");
 	}
 
 	#[test]

@@ -1499,10 +1499,8 @@ mod tests {
 			.lines()
 			.find(|l| l.starts_with('/') && !l.contains("/sandbox/"));
 		assert_eq!(left, None);
-		// nor a socket anywhere else, such as a virtual machine's
-		let socket = std::env::current_exe()
-			.unwrap()
-			.with_file_name(format!("las-{}.sock", std::process::id()));
+		// nor a socket anywhere else, such as a virtual machine's; the path of a socket must be short
+		let socket = PathBuf::from(format!("/var/tmp/las-{}.sock", std::process::id()));
 		let live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
 		let out = run_command(&format!("test -S {} && echo live; echo done", socket.display()), true);
 		let _ = std::fs::remove_file(&socket);

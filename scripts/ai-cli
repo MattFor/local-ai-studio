@@ -32,6 +32,7 @@ _AI_CMDS=(
     'chat;[MODEL] [PROMPT...];Plain model chat (ollama run)'
     'shell;[REQUEST...];Shell command from plain English (whatisit)'
     'agents;[NAME [ARGS...]];Any installed coding agent CLI, picked or by NAME (also ai NAME)'
+    'stats;[--by LIST] [--range RANGE] [--json];Usage of every agent CLI on every machine (more: ai stats --help)'
     'studio;;Open the Local AI Studio popup'
     'webapp;;Open the configured web UI in the browser'
     'remote;[HOST] [MODEL] [PROMPT...];Chat with a model on a Tailscale machine'
@@ -732,6 +733,7 @@ ai() {
         chat) _ai_chat "$@" ;;
         shell | nl2sh | whatisit) _ai_shell "$@" ;;
         agents) _ai_agent "$@" ;;
+        stats) ai-hub stats "$@" ;;
         studio)
             toggle_bin=$(command -v local-ai-studio-toggle 2>/dev/null || printf '%s\n' "$HOME/.local/bin/local-ai-studio-toggle")
             "$toggle_bin"

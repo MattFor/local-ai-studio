@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::agentstats::{self, Row};
 use crate::usage;
 
-/// Where an app keeps a record of its use, relative to its folder.
+/// Where an app keeps a record of its use, relative to its folder, or to the home when the path starts with `~/`.
 pub enum Log {
 	/// Every file under this folder that the test accepts; each is cached until it changes.
 	Files(&'static str, fn(&Path) -> bool, fn(&Path) -> Vec<Row>),
@@ -16,7 +16,7 @@ pub enum Log {
 }
 
 /// Reads an app's plan limits.
-pub type PlanReader = fn() -> Vec<usage::Row>;
+pub type PlanReader = fn() -> usage::Answer;
 
 pub struct Cli {
 	/// Its name on every screen and in the saved stats.
@@ -41,6 +41,10 @@ fn jsonl(path: &Path) -> bool {
 
 fn named(path: &Path, name: &str) -> bool {
 	path.file_name().is_some_and(|n| n == name)
+}
+
+fn cursor_chat(path: &Path) -> bool {
+	jsonl(path) && path.components().any(|c| c.as_os_str() == "agent-transcripts")
 }
 
 pub const ALL: &[Cli] = &[
@@ -91,14 +95,18 @@ pub const ALL: &[Cli] = &[
 		id: "cursor",
 		aliases: &["cursor-agent"],
 		bins: &["agent", "cursor-agent"],
-		about: "Cursor's coding agent. It keeps no token counts on disk, so only its prompts count.",
+		about: "Cursor's coding agent. Only its newer versions keep token counts on disk.",
 		home: ".cursor",
 		home_var: "",
-		logs: &[Log::Files(
-			"projects",
-			|p| jsonl(p) && p.components().any(|c| c.as_os_str() == "agent-transcripts"),
-			agentstats::cursor_log,
-		)],
+		logs: &[
+			Log::Files("projects", cursor_chat, agentstats::cursor_log),
+			Log::Files("~/.grok/agent-host/projects", cursor_chat, agentstats::cursor_log),
+			Log::Files(
+				"~/.grok/agent-host/sessions",
+				|p| named(p, "usage.json"),
+				agentstats::cursor_usage,
+			),
+		],
 		plan: Some((
 			usage::cursor,
 			"agent about (the Cursor CLI reports its plan, not its usage)",

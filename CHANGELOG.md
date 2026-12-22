@@ -2,8 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- Stats can be explored with the mouse and the keyboard. Click a row to narrow everything to it, a number to chart it, a
+  column to sort by it. Click a bar or drag over several to zoom into that time. Right click goes back.
+- Stats list usage by app, model, machine, project, session, role, month, day and hour, over any stretch of time.
+- Cache writes, thinking tokens, sessions, subagents and advisor calls are counted. Every row shows what its tokens cost
+  at public API prices.
+- `ai-hub stats` prints the same numbers in a shell, as a table or as JSON.
+- The menu of `ai-hub` and the tabs of the Studio take clicks.
+- `prices` in the config sets or corrects the price of a model.
+
 ### Changed
 
+- Plan limits keep the last answer of a service that refuses or does not reply. They show its age, the reason and the
+  time of the next try. A newer reading from another of your machines stands in for it.
 - Commands are read the way bash reads them. One that hides or builds its words (`$(…)`, a variable, `xargs`) asks in Auto
   and Manual. One with a file pattern, a redirection or a wrapper such as `command` no longer passes as only looking, so
   Manual asks.
@@ -13,6 +26,12 @@
 
 ### Fixed
 
+- Token counts of Claude Code missed advisor calls and counted a subagent's log twice when a resumed session had copied
+  it. The first start reads all logs again.
+- Cursor's tokens were not counted at all.
+- Chat works with models that have no tools or no thinking. They answered with an error.
+- A slow start of Ollama no longer reads as "No local Ollama is reachable".
+- A long prompt in the chat wraps between words. Code inside bold text shows without its backticks.
 - `calculate` could reach files, the Docker socket and the sockets of other programs. It now sees only the installed
   programs.
 - `command rm`, `find -delete`, `rm` inside a group, a substitution or `sh -c`, and paths to secrets spelled with quotes or
@@ -22,7 +41,7 @@
   and browser passwords.
 - Two quick presses of the shortcut no longer open two windows.
 - `app-text` removes control characters from window titles and page text.
-- Updated the TLS library and its list of trusted certificate authorities.
+- Updated the TLS library, its list of trusted certificate authorities and all other libraries.
 
 ## [1.0.0] - 04:09 CET 20-12-2026
 

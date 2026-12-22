@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use local_ai_studio::config;
+use local_ai_studio::{config, http};
 use serde_json::{Value, json};
 
 use crate::AppEvent;
@@ -32,27 +32,23 @@ impl Drop for Tunnel {
 	}
 }
 
-pub fn agent(timeout: Duration) -> ureq::Agent {
-	ureq::AgentBuilder::new()
-		.timeout_connect(Duration::from_secs(2))
-		.timeout_read(timeout)
-		.build()
-}
-
 fn get_json(url: &str, timeout: Duration) -> Option<Value> {
-	agent(timeout).get(url).timeout(timeout).call().ok()?.into_json().ok()
+	http::json(http::within(timeout).get(url).call()).ok()
 }
 
+/// Asks for the version, which needs no disk: listing the models can take seconds on a busy machine.
 fn ollama_up(base: &str) -> bool {
-	get_json(&format!("{base}/api/tags"), Duration::from_millis(800)).is_some()
+	get_json(&format!("{base}/api/version"), Duration::from_secs(3)).is_some()
 }
 
 fn search_up(base: &str) -> Option<String> {
-	agent(Duration::from_secs(1))
-		.get(&format!("{base}/healthz"))
-		.call()
-		.ok()
-		.map(|_| base.to_string())
+	http::success(
+		http::within(Duration::from_secs(1))
+			.get(format!("{base}/healthz"))
+			.call(),
+	)
+	.ok()
+	.map(|_| base.to_string())
 }
 
 pub fn hostname() -> String {
@@ -197,7 +193,7 @@ pub fn resolve(tx: Sender<AppEvent>) {
 }
 
 pub fn models(base: &str) -> Vec<String> {
-	let mut names: Vec<String> = get_json(&format!("{base}/api/tags"), Duration::from_secs(3))
+	let mut names: Vec<String> = get_json(&format!("{base}/api/tags"), Duration::from_secs(30))
 		.and_then(|v| v["models"].as_array().cloned())
 		.unwrap_or_default()
 		.iter()
@@ -238,8 +234,8 @@ impl Session {
 	pub fn close(&mut self) {
 		if let Some(base) = self.base.take() {
 			for (name, _, _) in loaded(&base) {
-				let _ = agent(Duration::from_secs(5))
-					.post(&format!("{base}/api/generate"))
+				let _ = http::within(Duration::from_secs(5))
+					.post(format!("{base}/api/generate"))
 					.send_json(json!({ "model": name, "keep_alive": 0 }));
 			}
 		}
@@ -248,16 +244,13 @@ impl Session {
 }
 
 pub fn web_search(base: &str, query: &str, news: bool) -> String {
-	let response = agent(Duration::from_secs(10))
-		.get(&format!("{base}/search"))
+	let answer = http::within(Duration::from_secs(10))
+		.get(format!("{base}/search"))
 		.query("q", query)
 		.query("format", "json")
 		.query("categories", if news { "news" } else { "general" })
 		.call();
-	let Ok(value) = response
-		.map_err(|e| e.to_string())
-		.and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()))
-	else {
+	let Ok(value) = http::json(answer) else {
 		return "Web search failed.".into();
 	};
 	let results = value["results"].as_array().cloned().unwrap_or_default();
@@ -286,14 +279,28 @@ pub fn web_search(base: &str, query: &str, news: bool) -> String {
 		.join("\n\n")
 }
 
-pub fn has_vision(base: &str, model: &str) -> bool {
-	agent(Duration::from_secs(3))
-		.post(&format!("{base}/api/show"))
-		.send_json(json!({ "model": model }))
+/// What a model can do.
+pub struct Skills {
+	pub vision: bool,
+	pub tools: bool,
+	pub thinking: bool,
+}
+
+/// Ollama refuses a request that asks a model for more than this. An Ollama that does not tell is taken to refuse
+/// nothing but pictures.
+pub fn skills(base: &str, model: &str) -> Skills {
+	let answer = http::within(Duration::from_secs(3))
+		.post(format!("{base}/api/show"))
+		.send_json(json!({ "model": model }));
+	let known = http::json(answer)
 		.ok()
-		.and_then(|r| r.into_json::<Value>().ok())
-		.and_then(|v| v["capabilities"].as_array().cloned())
-		.is_some_and(|caps| caps.iter().any(|c| c == "vision"))
+		.and_then(|v| v["capabilities"].as_array().cloned());
+	let can = |skill: &str| known.as_ref().map(|caps| caps.iter().any(|c| c == skill));
+	Skills {
+		vision: can("vision").unwrap_or(false),
+		tools: can("tools").unwrap_or(true),
+		thinking: can("thinking").unwrap_or(true),
+	}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

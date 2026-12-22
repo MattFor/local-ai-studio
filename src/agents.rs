@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use local_ai_studio::http;
+
 use crate::AppEvent;
 use crate::context::{self, Output};
 
@@ -344,22 +346,15 @@ fn run(
 		) }),
 		json!({ "role": "user", "content": task }),
 	];
-	let client = ureq::AgentBuilder::new()
-		.timeout_connect(Duration::from_secs(3))
-		.timeout_read(Duration::from_secs(900))
-		.build();
+	let client = http::streaming(Duration::from_secs(900));
 	for _ in 0..MAX_STEPS {
 		if cancel.load(Ordering::Relaxed) {
 			return Err("stopped".into());
 		}
 		let body =
 			json!({ "model": model, "messages": messages, "stream": false, "think": false, "tools": tools(vision) });
-		let reply: Value = client
-			.post(&format!("{base}/api/chat"))
-			.send_json(body)
-			.map_err(|e| format!("Ollama: {e}"))?
-			.into_json()
-			.map_err(|e| e.to_string())?;
+		let reply = http::json(client.post(format!("{base}/api/chat")).send_json(body))
+			.map_err(|e| format!("Ollama: {}", e.text))?;
 		let message = reply["message"].clone();
 		let calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
 		if let Some(text) = message["content"].as_str().filter(|t| !t.trim().is_empty()) {

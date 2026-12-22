@@ -12,15 +12,16 @@ use crate::agents::Status;
 use crate::md::{self, BLUE, DIM, GRAY, GREEN, LIGHT_BLUE, ORANGE, PURPLE, RED, TEAL, TEXT, YELLOW};
 use crate::ollama::Tier;
 use crate::settings::Mode;
-use crate::statsview::{self, compact, duration, panel, secs};
+use crate::statsview::{compact, duration, panel, secs};
 use crate::{App, Link, Message, Phase, Role};
+use local_ai_studio::explorer::Live;
 
 const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const USER_BG: Color = Color::Rgb(38, 38, 48);
 const PLACEHOLDER: &str = "Ask anything, or tell it what to do…";
 const BUSY_PLACEHOLDER: &str = "Add context or a correction; it reads it at its next step…";
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
 	let [top, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(frame.area());
 	draw_top(frame, app, top);
 	match app.tab {
@@ -31,39 +32,17 @@ pub fn draw(frame: &mut Frame, app: &App) {
 	draw_announce(frame, app);
 }
 
-fn draw_stats(frame: &mut Frame, app: &App, area: Rect) {
-	if app.stats_view > 0 {
-		let [body, help] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
-		if app.stats_view == 1 {
-			statsview::draw_agents(
-				frame,
-				body,
-				app.agent_usage.as_deref(),
-				&app.records,
-				&app.host,
-				app.stats_range,
-			);
-			footer(
-				frame,
-				app,
-				"c plan usage and history · f range · r read the logs again",
-				help,
-			);
-		} else {
-			let history = crate::agentstats::all_rows(app.agent_usage.as_deref().unwrap_or_default(), &app.records);
-			statsview::draw_usage(frame, body, app.usage.as_deref(), &history);
-			footer(frame, app, "c back to local stats · r refresh", help);
-		}
-		return;
-	}
-	let view = statsview::View {
+fn draw_stats(frame: &mut Frame, app: &mut App, area: Rect) {
+	let via = app.via().to_string();
+	let live = Live {
+		summaries: app.agent_usage.as_deref(),
 		records: &app.records,
 		loaded: &app.loaded,
+		limits: app.usage.as_deref(),
 		host: &app.host,
-		via: app.via(),
-		chart_title: "Replies per day · c shows every model's usage, the plans and their history",
+		via: &via,
 	};
-	statsview::draw(frame, area, &view);
+	app.stats.draw(frame, area, &live);
 }
 
 const ANNOUNCE_SECS: f32 = 1.4;
@@ -163,7 +142,7 @@ pub fn mode_style(mode: Mode) -> (&'static str, Color) {
 	}
 }
 
-fn draw_top(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_top(frame: &mut Frame, app: &mut App, area: Rect) {
 	let [left, right] = Layout::horizontal([Constraint::Length(30), Constraint::Min(10)]).areas(area);
 	let active = app
 		.agents
@@ -177,7 +156,15 @@ fn draw_top(frame: &mut Frame, app: &App, area: Rect) {
 	} else {
 		"Agents".into()
 	};
-	let tabs = Tabs::new(vec!["Chat".to_string(), agents_tab, "Stats".to_string()])
+	let names = ["Chat".to_string(), agents_tab, "Stats".to_string()];
+	// Each name has a space on both sides and a divider after it.
+	let mut x = left.x;
+	for (spot, name) in app.tab_spots.iter_mut().zip(&names) {
+		let width = name.len() as u16 + 2;
+		*spot = Rect { x, width, ..left };
+		x += width + 1;
+	}
+	let tabs = Tabs::new(names)
 		.select(app.tab)
 		.style(Style::new().fg(GRAY))
 		.highlight_style(
@@ -542,9 +529,9 @@ fn draw_chat(frame: &mut Frame, app: &App, area: Rect) {
 		lines.push(Line::default());
 		match message.role {
 			Role::User => {
-				// Wrapped like the input box (spaces kept, for pasted code), each piece beside the ❯ column.
+				// Spaces are kept, for pasted code; each piece stands beside the ❯ column.
 				let width = area.width.saturating_sub(6).max(1) as usize;
-				for (n, text) in wrap_input(&message.text, width).into_iter().enumerate() {
+				for (n, text) in wrap_words(&message.text, width).into_iter().enumerate() {
 					let prefix = if n == 0 { " ❯ " } else { "   " };
 					lines.push(Line::from(vec![
 						Span::styled(prefix, Style::new().fg(BLUE).bg(USER_BG).add_modifier(Modifier::BOLD)),
@@ -662,6 +649,29 @@ fn wrap_input(text: &str, width: usize) -> Vec<String> {
 		if used == 0 {
 			out.push(String::new());
 		}
+	}
+	out
+}
+
+/// Wraps between words and keeps every space inside a line; only a word longer than a line is cut.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+	let cells = |s: &str| UnicodeWidthStr::width(s);
+	let mut out: Vec<String> = Vec::new();
+	for line in text.split('\n') {
+		let mut row = String::new();
+		for word in line.split_inclusive(' ') {
+			let bare = word.trim_end_matches(' ');
+			if !row.trim().is_empty() && cells(&row) + cells(bare) > width {
+				out.push(std::mem::take(&mut row).trim_end().to_string());
+			}
+			if cells(&row) + cells(bare) > width {
+				out.extend(wrap_input(&(std::mem::take(&mut row) + bare), width));
+				row = out.pop().unwrap_or_default() + &word[bare.len()..];
+			} else {
+				row += word;
+			}
+		}
+		out.push(row);
 	}
 	out
 }
@@ -869,6 +879,9 @@ mod tests {
 
 	#[test]
 	fn input_wrapping_and_cursor_agree() {
+		assert_eq!(wrap_words("one two  three", 8), ["one two", "three"]);
+		assert_eq!(wrap_words("  let x = 1;\n\nend", 9), ["  let x =", "1;", "", "end"]);
+		assert_eq!(wrap_words("a abcdefghij k", 4), ["a", "abcd", "efgh", "ij k"]);
 		assert_eq!(wrap_input("abcdef", 4), ["abcd", "ef"]);
 		assert_eq!(wrap_input("abcd", 4), ["abcd", ""]);
 		assert_eq!(wrap_input("ab\n\ncd", 4), ["ab", "", "cd"]);

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use local_ai_studio::http;
+
 /// A tool result: text for the model, optional images (base64 PNG), and a short label for the chat log.
 pub struct Output {
 	pub text: String,
@@ -223,18 +225,23 @@ pub fn fetch_page(url: &str) -> Output {
 	if !url.starts_with("http://") && !url.starts_with("https://") {
 		return Output::text(format!("refused {url}"), "Only http and https URLs can be read.");
 	}
-	let response = ureq::AgentBuilder::new()
-		.timeout(Duration::from_secs(15))
-		.user_agent("Mozilla/5.0 (X11; Linux x86_64) local-ai-studio")
-		.build()
-		.get(url)
-		.call();
-	let Ok(response) = response else {
+	// shortcut: a host name outside ASCII still fails, add an IDNA library if one is ever needed.
+	let mut encoded = String::new();
+	for c in url.trim().chars() {
+		if c.is_ascii_graphic() {
+			encoded.push(c);
+		} else {
+			let bytes = c.to_string().into_bytes();
+			encoded.extend(bytes.iter().map(|b| format!("%{b:02X}")));
+		}
+	}
+	let Ok(page) = http::success(http::browser(Duration::from_secs(15)).get(&encoded).call()) else {
 		return Output::text(format!("could not open {host}"), "The page could not be fetched.");
 	};
-	let html = response.content_type().contains("html");
+	// Without a type a page is plain text, as the old HTTP library assumed.
+	let html = page.mime_type().is_some_and(|t| t.contains("html"));
 	let mut body = Vec::new();
-	let _ = response.into_reader().take(3 << 20).read_to_end(&mut body);
+	let _ = page.into_reader().take(3 << 20).read_to_end(&mut body);
 	let raw = String::from_utf8_lossy(&body);
 	let text = if html { html_to_text(&raw) } else { raw.into_owned() };
 	Output::text(format!("read {host}"), text.chars().take(12000).collect::<String>())
@@ -253,10 +260,7 @@ pub fn dictionary(word: &str, language: &str) -> Output {
 		"english" => false,
 		_ => word.chars().any(is_japanese),
 	};
-	let agent = ureq::AgentBuilder::new()
-		.timeout(Duration::from_secs(10))
-		.user_agent("local-ai-studio")
-		.build();
+	let agent = http::within(Duration::from_secs(10));
 	let (request, site) = if japanese {
 		(
 			agent
@@ -276,14 +280,12 @@ pub fn dictionary(word: &str, language: &str) -> Output {
 			"English lookups take one plain word; for Japanese set language to japanese.",
 		);
 	};
-	let text = match request.call() {
-		Ok(response) => match response.into_json::<serde_json::Value>() {
-			Ok(value) if japanese => jisho_text(&value),
-			Ok(value) => english_text(&value),
-			Err(_) => format!("{site} sent something unreadable."),
-		},
-		Err(ureq::Error::Status(404, _)) => format!("{site} has no entry for {word}."),
-		Err(e) => format!("{site} could not be reached: {e}"),
+	let text = match http::json(request.call()) {
+		Ok(value) if japanese => jisho_text(&value),
+		Ok(value) => english_text(&value),
+		Err(e) if e.status == 404 => format!("{site} has no entry for {word}."),
+		Err(e) if e.status > 0 => format!("{site} refused the lookup (HTTP {}).", e.status),
+		Err(e) => format!("{site} could not be reached: {}", e.text),
 	};
 	Output::text(format!("looked up {word}"), text)
 }

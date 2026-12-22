@@ -13,7 +13,7 @@ use crate::context::Output;
 use crate::exec::{self, Act};
 use crate::ollama::{self, Endpoint, Tier};
 use crate::tools::{self, Counts, Toolbox};
-use local_ai_studio::stats;
+use local_ai_studio::{http, stats};
 
 /// Enough for real multi-step jobs; the user can always stop a reply with Esc.
 const MAX_ROUNDS: usize = 30;
@@ -128,7 +128,8 @@ pub fn reply(mut req: Request) {
 	};
 	send(Gen::Routed(model.clone(), tier));
 	req.toolbox.model = model.clone();
-	req.toolbox.vision = ollama::has_vision(&req.endpoint.base, &model);
+	let skills = ollama::skills(&req.endpoint.base, &model);
+	req.toolbox.vision = skills.vision;
 	let tools = tools::schemas(&req.toolbox);
 	let has_mail = || !req.inbox.lock().unwrap().is_empty();
 	let steer = |messages: &mut Vec<Value>, history: &mut Vec<Value>| {
@@ -152,7 +153,7 @@ pub fn reply(mut req: Request) {
 	let mut reply = String::new();
 	let mut reply_bytes = 0u64;
 	let mut history = Vec::new();
-	let mut think = req.think;
+	let mut think = req.think && skills.thinking;
 	let mut budget = tier.budget();
 	let mut messages = req.messages.clone();
 	let mut round = 0;
@@ -161,7 +162,7 @@ pub fn reply(mut req: Request) {
 	let mut nudged = false;
 	while round <= MAX_ROUNDS {
 		let mut body = json!({ "model": model, "messages": messages, "stream": true, "think": think });
-		if round < MAX_ROUNDS {
+		if round < MAX_ROUNDS && skills.tools {
 			body["tools"] = tools.clone();
 		}
 		let mut stats = |chunk: &Value| {
@@ -411,8 +412,8 @@ pub fn prewarm(base: &str, model: &str, system: Value, toolbox: &Toolbox) {
 		"think": false,
 		"options": { "num_predict": 1 }
 	});
-	let _ = ollama::agent(Duration::from_secs(300))
-		.post(&format!("{base}/api/chat"))
+	let _ = http::streaming(Duration::from_secs(300))
+		.post(format!("{base}/api/chat"))
 		.send_json(body);
 }
 
@@ -425,23 +426,26 @@ fn stream(
 	on_token: &mut impl FnMut(bool, &str),
 	stats: &mut impl FnMut(&Value),
 ) -> Stream {
-	let response = match ollama::agent(Duration::from_secs(900))
-		.post(&format!("{base}/api/chat"))
-		.send_json(body)
-	{
-		Ok(r) => r,
-		Err(ureq::Error::Status(code, r)) => {
-			let detail = r.into_string().unwrap_or_default();
-			return Stream::Failed(format!("Ollama answered {code}: {}", detail.trim()));
+	let answer = http::streaming(Duration::from_secs(900))
+		.post(format!("{base}/api/chat"))
+		.send_json(body);
+	let answer = match http::success(answer) {
+		Ok(body) => body,
+		Err(e) if e.status > 0 => {
+			let mut why = format!("Ollama answered {}: {}", e.status, e.text.trim());
+			if e.text.contains("context length") {
+				why += "\nStart Ollama with `ai-cli on`, or set OLLAMA_CONTEXT_LENGTH to 32768 or more.";
+			}
+			return Stream::Failed(why);
 		}
-		Err(e) => return Stream::Failed(format!("Ollama is not reachable: {e}")),
+		Err(e) => return Stream::Failed(format!("Ollama is not reachable: {}", e.text)),
 	};
 	let mut content = String::new();
 	let mut thinking = String::new();
 	let mut thinking_tokens = 0;
 	let mut calls = Vec::new();
 	let mut think_parser = ThinkParser::default();
-	for line in BufReader::new(response.into_reader()).lines() {
+	for line in BufReader::new(answer.into_reader()).lines() {
 		// Returning drops the response, which closes the connection and makes Ollama stop generating.
 		if cancel.load(Ordering::Relaxed) {
 			return Stream::Stopped;

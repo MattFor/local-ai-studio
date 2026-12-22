@@ -2,9 +2,10 @@
 //! summed per day, hour, model and project.
 //! Each machine writes its sums to its own file under the stats directory. Only counts are stored, never prompts or replies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
@@ -15,11 +16,17 @@ use serde_json::Value;
 
 use crate::clis::{self, Log};
 use crate::config::{self, RemoteMachine};
-use crate::stats;
+use crate::{prices, stats};
 
+fn zero(n: &u64) -> bool {
+	*n == 0
+}
+
+/// What one app used in one hour, split as finely as its logs allow; empty and zero fields are left out of the files.
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 #[serde(default)]
 pub struct Row {
+	#[serde(skip_serializing_if = "String::is_empty")]
 	pub host: String,
 	pub agent: String,
 	/// Local date, YYYY-MM-DD.
@@ -27,20 +34,59 @@ pub struct Row {
 	/// Local hour of the day, 0-23.
 	pub hour: u8,
 	/// The folder the app worked in, as a path on its machine; empty when the app does not say.
+	#[serde(skip_serializing_if = "String::is_empty")]
 	pub project: String,
 	/// Empty on rows that only count sessions and prompts.
+	#[serde(skip_serializing_if = "String::is_empty")]
 	pub model: String,
+	/// The app's own id of the session; a subagent's use belongs to the session that started it.
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub session: String,
+	/// Who in the session used the model: empty for the session itself, else "subagent" or "advisor".
+	#[serde(skip_serializing_if = "String::is_empty")]
+	pub role: String,
+	/// Sessions these rows stand for when they carry no session id (files written before 1.1).
+	#[serde(skip_serializing_if = "zero")]
 	pub sessions: u64,
+	#[serde(skip_serializing_if = "zero")]
 	pub prompts: u64,
+	#[serde(skip_serializing_if = "zero")]
 	pub requests: u64,
 	/// Every input token, cached ones included.
+	#[serde(skip_serializing_if = "zero")]
 	pub input: u64,
+	/// The part of the input read from the prompt cache.
+	#[serde(skip_serializing_if = "zero")]
 	pub cached: u64,
+	/// The part of the input written to the prompt cache.
+	#[serde(skip_serializing_if = "zero")]
+	pub cache_write: u64,
+	/// The part of the cache writes kept for an hour.
+	#[serde(skip_serializing_if = "zero")]
+	pub cache_write_1h: u64,
+	/// Every output token, thinking included.
+	#[serde(skip_serializing_if = "zero")]
 	pub output: u64,
+	/// The part of the output spent on thinking.
+	#[serde(skip_serializing_if = "zero")]
+	pub thinking: u64,
+	/// Web searches the model's vendor ran.
+	#[serde(skip_serializing_if = "zero")]
+	pub searches: u64,
 	/// Bytes of text the model wrote: replies, thinking and tool-call input.
+	#[serde(skip_serializing_if = "zero")]
 	pub written: u64,
+	/// Requests from logs that were deleted before cache writes, thinking and advisors were counted.
+	#[serde(skip_serializing_if = "zero")]
+	pub coarse: u64,
 	/// Last activity, unix seconds.
 	pub last: i64,
+	/// List price in US dollars, worked out by [`prices::fill`].
+	#[serde(skip)]
+	pub cost: f64,
+	/// Tokens of models without a known price.
+	#[serde(skip)]
+	pub unpriced: u64,
 }
 
 impl Row {
@@ -50,9 +96,16 @@ impl Row {
 		self.requests += o.requests;
 		self.input += o.input;
 		self.cached += o.cached;
+		self.cache_write += o.cache_write;
+		self.cache_write_1h += o.cache_write_1h;
 		self.output += o.output;
+		self.thinking += o.thinking;
+		self.searches += o.searches;
 		self.written += o.written;
+		self.coarse += o.coarse;
 		self.last = self.last.max(o.last);
+		self.cost += o.cost;
+		self.unpriced += o.unpriced;
 	}
 }
 
@@ -80,22 +133,36 @@ fn written(content: &Value) -> u64 {
 		.sum::<usize>() as u64
 }
 
-/// Rows summed per hour, model and project; readers set `project` before adding what happened there.
+/// Rows summed per hour, model, role, project and session; readers set the last two before adding what happened there.
 #[derive(Default)]
 struct Sums {
 	project: String,
-	rows: HashMap<(String, u8, String, String), Row>,
+	session: String,
+	rows: HashMap<(String, u8, String, String, String, String), Row>,
 }
 
 impl Sums {
 	fn add(&mut self, ts: i64, model: &str, row: Row) {
+		self.add_as("", ts, model, row);
+	}
+
+	fn add_as(&mut self, role: &str, ts: i64, model: &str, row: Row) {
 		let (day, hour) = day_hour(ts);
-		let key = (day.clone(), hour, model.to_string(), self.project.clone());
+		let key = (
+			day.clone(),
+			hour,
+			model.to_string(),
+			role.to_string(),
+			self.project.clone(),
+			self.session.clone(),
+		);
 		let entry = self.rows.entry(key).or_insert_with(|| Row {
 			day,
 			hour,
 			model: model.to_string(),
+			role: role.to_string(),
 			project: self.project.clone(),
+			session: self.session.clone(),
 			..Default::default()
 		});
 		entry.add(&Row { last: ts, ..row });
@@ -104,6 +171,35 @@ impl Sums {
 	fn rows(self) -> Vec<Row> {
 		self.rows.into_values().collect()
 	}
+}
+
+/// Rows added up, a session counted once however many rows it has.
+#[derive(Default)]
+pub struct Sum<'a> {
+	pub row: Row,
+	named: HashSet<&'a str>,
+}
+
+impl<'a> Sum<'a> {
+	pub fn add(&mut self, r: &'a Row) {
+		self.row.add(r);
+		if !r.session.is_empty() {
+			self.named.insert(&r.session);
+		}
+	}
+
+	pub fn sessions(&self) -> u64 {
+		self.named.len() as u64 + self.row.sessions
+	}
+}
+
+/// The folder names above and including a path, nearest first.
+fn folder(path: &Path, up: usize) -> String {
+	path.ancestors()
+		.nth(up)
+		.and_then(Path::file_name)
+		.map(|n| n.to_string_lossy().into_owned())
+		.unwrap_or_default()
 }
 
 /// A folder name with every `/`, `.` and other non-letter written as `-`, as Claude Code and Cursor name their
@@ -175,12 +271,45 @@ fn files_under(dir: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
 	found
 }
 
+/// Whether Claude Code logged this line for something a person or a script asked, not for a tool result, a reminder or
+/// a message between agents.
+fn claude_prompt(entry: &Value) -> bool {
+	let own = |key: &str, fine: &[&str]| entry[key].as_str().is_none_or(|v| fine.contains(&v));
+	let content = &entry["message"]["content"];
+	let text = content.as_str().or_else(|| {
+		content
+			.as_array()?
+			.iter()
+			.find_map(|b| b["text"].as_str().filter(|_| b["type"] == "text"))
+	});
+	entry["type"] == "user"
+		&& entry["isMeta"] != true
+		&& entry["isSidechain"] != true
+		&& entry["origin"]["kind"].as_str().is_none_or(|k| k == "human")
+		&& own("promptSource", &["typed", "queued", "sdk"])
+		&& text.is_some_and(|t| !t.starts_with("<local-command") && !t.starts_with("[Request interrupted"))
+}
+
+/// The session a transcript belongs to: its own name, or for a subagent's log the folder of the session above it.
+fn claude_session(path: &Path) -> String {
+	let subagents = path.ancestors().find(|a| a.ends_with("subagents"));
+	match subagents.and_then(Path::parent).and_then(Path::file_name) {
+		Some(session) => session.to_string_lossy().into_owned(),
+		None => path
+			.file_stem()
+			.map(|n| n.to_string_lossy().into_owned())
+			.unwrap_or_default(),
+	}
+}
+
 /// A Claude Code transcript. Each API message is logged once per content block, so its usage counts once per id
 /// while every line adds its block's text.
 pub(crate) fn claude_log(path: &Path) -> Vec<Row> {
 	#[derive(Deserialize)]
 	struct Line {
 		timestamp: String,
+		#[serde(default, rename = "isSidechain")]
+		subagent: bool,
 		message: Message,
 	}
 	#[derive(Deserialize)]
@@ -194,12 +323,59 @@ pub(crate) fn claude_log(path: &Path) -> Vec<Row> {
 	#[derive(Deserialize, Default)]
 	#[serde(default)]
 	struct Usage {
+		#[serde(flatten)]
+		tokens: Tokens,
+		// Newer details stay optional, so a shape this reader does not know costs a detail and never the message.
+		output_tokens_details: Option<Details>,
+		server_tool_use: Option<Searches>,
+		/// What the request ran inside: its own turns, and calls to other models that `tokens` leaves out.
+		iterations: Value,
+	}
+	#[derive(Deserialize, Default)]
+	#[serde(default)]
+	struct Tokens {
 		input_tokens: u64,
 		cache_creation_input_tokens: u64,
 		cache_read_input_tokens: u64,
 		output_tokens: u64,
+		cache_creation: Option<Written>,
 	}
-	let mut sums = Sums::default();
+	#[derive(Deserialize, Default)]
+	#[serde(default)]
+	struct Written {
+		ephemeral_1h_input_tokens: u64,
+	}
+	#[derive(Deserialize, Default)]
+	#[serde(default)]
+	struct Details {
+		thinking_tokens: u64,
+	}
+	#[derive(Deserialize, Default)]
+	#[serde(default)]
+	struct Searches {
+		web_search_requests: u64,
+	}
+	#[derive(Deserialize, Default)]
+	#[serde(default)]
+	struct Iteration {
+		r#type: String,
+		model: Option<String>,
+		#[serde(flatten)]
+		tokens: Tokens,
+	}
+	let counted = |t: &Tokens| Row {
+		requests: 1,
+		input: t.input_tokens + t.cache_creation_input_tokens + t.cache_read_input_tokens,
+		cached: t.cache_read_input_tokens,
+		cache_write: t.cache_creation_input_tokens,
+		cache_write_1h: t.cache_creation.as_ref().map_or(0, |w| w.ephemeral_1h_input_tokens),
+		output: t.output_tokens,
+		..Default::default()
+	};
+	let mut sums = Sums {
+		session: claude_session(path),
+		..Default::default()
+	};
 	let mut seen = HashSet::new();
 	for line in lines(path) {
 		// The first working folder logged is where the session started; later ones follow the shell's cd.
@@ -208,15 +384,35 @@ pub(crate) fn claude_log(path: &Path) -> Vec<Row> {
 			sums.project = entry["cwd"].as_str().unwrap_or_default().to_string();
 		}
 		if !line.contains("\"type\":\"assistant\"") {
+			if line.contains("\"type\":\"user\"") && !line.contains("\"type\":\"tool_result\"") {
+				let entry: Value = serde_json::from_str(&line).unwrap_or_default();
+				if claude_prompt(&entry) {
+					let row = Row {
+						prompts: 1,
+						..Default::default()
+					};
+					sums.add(rfc3339(entry["timestamp"].as_str().unwrap_or("")), "", row);
+				}
+			}
 			continue;
 		}
-		let Ok(Line { timestamp, message }) = serde_json::from_str::<Line>(&line) else {
+		let Ok(Line {
+			timestamp,
+			subagent,
+			message,
+		}) = serde_json::from_str::<Line>(&line)
+		else {
 			continue;
 		};
 		// Locally made error messages carry this model and no real usage.
 		if message.model == "<synthetic>" {
 			continue;
 		}
+		if sums.project.is_empty() {
+			sums.project = claude_folder(path);
+		}
+		let ts = rfc3339(&timestamp);
+		let role = if subagent { "subagent" } else { "" };
 		let mut row = Row {
 			written: written(&message.content),
 			..Default::default()
@@ -224,17 +420,23 @@ pub(crate) fn claude_log(path: &Path) -> Vec<Row> {
 		if seen.insert(message.id) {
 			let u = message.usage;
 			row = Row {
-				requests: 1,
-				input: u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens,
-				cached: u.cache_read_input_tokens,
-				output: u.output_tokens,
-				..row
+				thinking: u.output_tokens_details.map_or(0, |d| d.thinking_tokens),
+				searches: u.server_tool_use.map_or(0, |s| s.web_search_requests),
+				written: row.written,
+				..counted(&u.tokens)
 			};
+			// An advisor's answer is billed at its own model's price, on top of the message that asked for it.
+			let inside = u.iterations.as_array().into_iter().flatten();
+			for other in inside.filter_map(|i| Iteration::deserialize(i).ok()) {
+				if other.r#type == "message" {
+					continue;
+				}
+				let model = other.model.as_deref().unwrap_or(&message.model);
+				let role = other.r#type.trim_end_matches("_message");
+				sums.add_as(role, ts, model, counted(&other.tokens));
+			}
 		}
-		if sums.project.is_empty() {
-			sums.project = claude_folder(path);
-		}
-		sums.add(rfc3339(&timestamp), &message.model, row);
+		sums.add_as(role, ts, &message.model, row);
 	}
 	sums.rows()
 }
@@ -253,13 +455,51 @@ fn claude_folder(path: &Path) -> String {
 pub(crate) fn codex_log(path: &Path) -> Vec<Row> {
 	let mut sums = Sums::default();
 	let mut model = String::new();
-	let mut before = [0u64; 3];
-	let wanted = ["\"turn_context\"", "\"token_count\"", "\"response_item\""];
+	let mut role = "";
+	let mut before = [0u64; 5];
+	let wanted = [
+		"\"session_meta\"",
+		"\"turn_context\"",
+		"\"token_count\"",
+		"\"response_item\"",
+		"\"UserMessage\"",
+		"\"user_message\"",
+	];
 	for line in lines(path).filter(|l| wanted.iter().any(|w| l.contains(w))) {
 		let Ok(event) = serde_json::from_str::<Value>(&line) else {
 			continue;
 		};
 		let payload = &event["payload"];
+		let ts = rfc3339(event["timestamp"].as_str().unwrap_or(""));
+		if event["type"] == "session_meta" {
+			// A subagent's rollout starts with its own entry and repeats its parent's after it.
+			if sums.session.is_empty() {
+				let parent = &payload["source"]["subagent"]["thread_spawn"]["parent_thread_id"];
+				if payload["source"]["subagent"].is_null() {
+					sums.session = payload["id"].as_str().unwrap_or_default().to_string();
+				} else {
+					role = "subagent";
+					let id = parent.as_str().or(payload["session_id"].as_str());
+					sums.session = id.or(payload["id"].as_str()).unwrap_or_default().to_string();
+				}
+				sums.project = payload["cwd"].as_str().unwrap_or_default().to_string();
+				sums.add_as(role, ts, "", Row::default());
+			}
+			continue;
+		}
+		if event["type"] == "event_msg" {
+			let typed = payload["type"] == "user_message" || payload["item"]["type"] == "UserMessage";
+			if typed && role.is_empty() {
+				let row = Row {
+					prompts: 1,
+					..Default::default()
+				};
+				sums.add(ts, "", row);
+			}
+			if payload["type"] != "token_count" {
+				continue;
+			}
+		}
 		if event["type"] == "turn_context" {
 			model = payload["model"].as_str().unwrap_or_default().to_string();
 			if sums.project.is_empty() {
@@ -276,8 +516,9 @@ pub(crate) fn codex_log(path: &Path) -> Vec<Row> {
 				_ => 0,
 			};
 			if bytes > 0 {
-				sums.add(
-					rfc3339(event["timestamp"].as_str().unwrap_or("")),
+				sums.add_as(
+					role,
+					ts,
 					&model,
 					Row {
 						written: bytes,
@@ -288,23 +529,33 @@ pub(crate) fn codex_log(path: &Path) -> Vec<Row> {
 			continue;
 		}
 		let total = &payload["info"]["total_token_usage"];
-		let now = ["input_tokens", "cached_input_tokens", "output_tokens"].map(|k| total[k].as_u64().unwrap_or(0));
+		let now = [
+			"input_tokens",
+			"cached_input_tokens",
+			"output_tokens",
+			"cache_write_input_tokens",
+			"reasoning_output_tokens",
+		]
+		.map(|k| total[k].as_u64().unwrap_or(0));
 		// A total that shrank started over, so all of it is new.
 		let grew = if now.iter().zip(&before).any(|(n, b)| n < b) {
 			now
 		} else {
-			[0, 1, 2].map(|i| now[i] - before[i])
+			[0, 1, 2, 3, 4].map(|i| now[i] - before[i])
 		};
 		before = now;
 		if grew[0] + grew[2] > 0 {
-			sums.add(
-				rfc3339(event["timestamp"].as_str().unwrap_or("")),
+			sums.add_as(
+				role,
+				ts,
 				&model,
 				Row {
 					requests: 1,
 					input: grew[0],
 					cached: grew[1],
 					output: grew[2],
+					cache_write: grew[3],
+					thinking: grew[4],
 					..Default::default()
 				},
 			);
@@ -315,8 +566,12 @@ pub(crate) fn codex_log(path: &Path) -> Vec<Row> {
 
 /// An Antigravity CLI transcript (`~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`).
 pub(crate) fn antigravity_log(path: &Path) -> Vec<Row> {
-	let mut sums = Sums::default();
-	let mut counted_session = false;
+	// brain/SESSION/.system_generated/logs/transcript.jsonl
+	let mut sums = Sums {
+		session: folder(path, 3),
+		..Default::default()
+	};
+	let mut placed = false;
 	// Transcripts do not name their folder; the CLI's prompt history does, so the first prompt's entry gives it.
 	let history = path.ancestors().nth(5).map(|cli| cli.join("history.jsonl"));
 	let workspaces: Vec<(i64, String)> = history
@@ -337,8 +592,7 @@ pub(crate) fn antigravity_log(path: &Path) -> Vec<Row> {
 		let ts = rfc3339(entry["created_at"].as_str().unwrap_or(""));
 		match entry["type"].as_str() {
 			Some("USER_INPUT") => {
-				let sessions = u64::from(!counted_session);
-				if !counted_session {
+				if !placed {
 					sums.project = workspaces
 						.iter()
 						.filter(|(at, _)| (at - ts).abs() <= 120)
@@ -346,12 +600,11 @@ pub(crate) fn antigravity_log(path: &Path) -> Vec<Row> {
 						.map(|(_, w)| w.clone())
 						.unwrap_or_default();
 				}
-				counted_session = true;
+				placed = true;
 				sums.add(
 					ts,
 					"",
 					Row {
-						sessions,
 						prompts: 1,
 						..Default::default()
 					},
@@ -387,50 +640,94 @@ pub(crate) fn antigravity_log(path: &Path) -> Vec<Row> {
 	sums.rows()
 }
 
-/// A Cursor Agent chat. Cursor keeps no token counts or times in it, so its prompts count on the day it last changed.
+/// The time Cursor writes above a prompt, such as "Sunday, Dec 20, 2026, 3:47 AM (UTC+1)".
+fn cursor_time(line: &str) -> Option<i64> {
+	let text = line.split_once("<timestamp>")?.1.split_once("</timestamp>")?.0;
+	let (local, zone) = text.split_once(" (UTC")?;
+	let local = chrono::NaiveDateTime::parse_from_str(local, "%A, %b %e, %Y, %I:%M %p").ok()?;
+	let zone = zone.trim_end_matches(')').replace('−', "-");
+	let (hours, minutes) = zone.split_once(':').unwrap_or((&zone, "0"));
+	let ahead = hours.trim_start_matches(['+', '-']).parse::<i64>().unwrap_or(0) * 60 + minutes.parse::<i64>().ok()?;
+	let ahead = if zone.starts_with('-') { -ahead } else { ahead };
+	Some(local.and_utc().timestamp() - ahead * 60)
+}
+
+/// The chat a Cursor transcript belongs to: its own name, or for a subagent's the folder of the chat above it.
+fn cursor_session(path: &Path) -> String {
+	let subagents = path.ancestors().find(|a| a.ends_with("subagents"));
+	folder(subagents.unwrap_or(path), 1)
+}
+
+/// The tokens Cursor's own agent host saves beside a chat, one entry per turn. Older chats have no such file.
+pub(crate) fn cursor_usage(path: &Path) -> Vec<Row> {
+	let mut sums = Sums {
+		session: folder(path, 1),
+		project: json_file(&path.with_file_name("meta.json"))["workspacePaths"][0]
+			.as_str()
+			.unwrap_or_default()
+			.to_string(),
+		..Default::default()
+	};
+	for turn in json_file(path)["turns"].as_array().into_iter().flatten() {
+		let ts = rfc3339(turn["endedAt"].as_str().unwrap_or(""));
+		for (model, used) in turn["modelUsage"].as_object().into_iter().flatten() {
+			let n = |k: &str| used[k].as_u64().unwrap_or(0);
+			let row = Row {
+				requests: n("modelCalls"),
+				input: n("inputTokens"),
+				cached: n("cachedReadTokens"),
+				cache_write: n("cacheCreationTokens"),
+				output: n("outputTokens"),
+				thinking: n("reasoningTokens"),
+				..Default::default()
+			};
+			sums.add(ts, model, row);
+		}
+	}
+	sums.rows()
+}
+
+/// A Cursor Agent chat. It holds no token counts, and older ones no times: those count when the file last changed.
 pub(crate) fn cursor_log(path: &Path) -> Vec<Row> {
 	let changed = std::fs::metadata(path)
 		.and_then(|m| m.modified())
 		.ok()
 		.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
 		.map_or(0, |d| d.as_secs() as i64);
-	let (mut prompts, mut bytes) = (0, 0);
-	let folder = path
+	let project = path
 		.ancestors()
 		.find(|a| a.parent().and_then(Path::file_name).is_some_and(|n| n == "projects"));
+	let role = if path.components().any(|c| c.as_os_str() == "subagents") {
+		"subagent"
+	} else {
+		""
+	};
+	let mut sums = Sums {
+		project: project.map(|p| undash(&folder(p, 0))).unwrap_or_default(),
+		session: cursor_session(path),
+		..Default::default()
+	};
+	let mut ts = changed;
 	for line in lines(path) {
+		let mut row = Row::default();
 		if line.starts_with("{\"role\":\"user\"") {
-			prompts += 1;
+			ts = cursor_time(&line).unwrap_or(ts);
+			row.prompts = u64::from(role.is_empty());
 		} else if line.starts_with("{\"role\":\"assistant\"")
 			&& let Ok(entry) = serde_json::from_str::<Value>(&line)
 		{
-			bytes += written(&entry["message"]["content"]);
+			row.written = written(&entry["message"]["content"]);
+		} else {
+			continue;
 		}
+		sums.add_as(role, ts, "", row);
 	}
-	let mut sums = Sums {
-		project: folder
-			.and_then(Path::file_name)
-			.map(|n| undash(&n.to_string_lossy()))
-			.unwrap_or_default(),
-		..Default::default()
-	};
-	sums.add(
-		changed,
-		"",
-		Row {
-			sessions: 1,
-			prompts,
-			written: bytes,
-			..Default::default()
-		},
-	);
 	sums.rows()
 }
 
-/// Typed prompts from a history file, each session counted on the day of its first prompt.
+/// Typed prompts from a history file, which outlives the logs of the sessions it names.
 fn history(path: &Path, ts_key: &str, ms: bool, session_key: &str, project: impl Fn(&Value) -> String) -> Vec<Row> {
 	let mut sums = Sums::default();
-	let mut sessions = HashSet::new();
 	for line in lines(path) {
 		let Ok(entry) = serde_json::from_str::<Value>(&line) else {
 			continue;
@@ -440,12 +737,11 @@ fn history(path: &Path, ts_key: &str, ms: bool, session_key: &str, project: impl
 		};
 		let ts = if ms { ts / 1000 } else { ts };
 		sums.project = project(&entry);
-		let new = sessions.insert(entry[session_key].as_str().unwrap_or_default().to_string());
+		sums.session = entry[session_key].as_str().unwrap_or_default().to_string();
 		sums.add(
 			ts,
 			"",
 			Row {
-				sessions: u64::from(new),
 				prompts: 1,
 				..Default::default()
 			},
@@ -507,7 +803,15 @@ pub(crate) fn vibe_session(current: &Path) -> Vec<Row> {
 			.as_str()
 			.unwrap_or_default()
 			.to_string(),
+		session: meta["parent_session_id"]
+			.as_str()
+			.map_or_else(|| folder(current, 1), String::from),
 		..Default::default()
+	};
+	let role = if meta["parent_session_id"].is_null() {
+		""
+	} else {
+		"subagent"
 	};
 	let mut seen = HashSet::new();
 	let (mut requests, mut bytes, mut last) = (0, 0, rfc3339(meta["start_time"].as_str().unwrap_or("")));
@@ -522,7 +826,11 @@ pub(crate) fn vibe_session(current: &Path) -> Vec<Row> {
 			continue;
 		}
 		last = last.max(entry["updatedAt"].as_i64().unwrap_or(0) / 1000);
-		if entry["type"] == "message" && entry["role"] == "user" && seen.insert(entry["id"].to_string()) {
+		if role.is_empty()
+			&& entry["type"] == "message"
+			&& entry["role"] == "user"
+			&& seen.insert(entry["id"].to_string())
+		{
 			let row = Row {
 				prompts: 1,
 				..Default::default()
@@ -530,14 +838,13 @@ pub(crate) fn vibe_session(current: &Path) -> Vec<Row> {
 			sums.add(entry["createdAt"].as_i64().unwrap_or(0) / 1000, "", row);
 		}
 	}
-	if meta["parent_session_id"].is_null() {
-		let row = Row {
-			sessions: 1,
-			..Default::default()
-		};
-		sums.add(rfc3339(meta["start_time"].as_str().unwrap_or("")), "", row);
-	}
-	// ponytail: the whole session's tokens land on its last day, and whether a parent's total includes its
+	sums.add_as(
+		role,
+		rfc3339(meta["start_time"].as_str().unwrap_or("")),
+		"",
+		Row::default(),
+	);
+	// shortcut: the whole session's tokens land on its last hour, and whether a parent's total includes its
 	// subagents is unverified (no subagent sessions yet); split per call if Vibe ever keeps per-call usage.
 	let usage = &state["snapshot"]["session"]["tokenUsage"];
 	let n = |k: &str| usage[k].as_u64().unwrap_or(0);
@@ -551,7 +858,7 @@ pub(crate) fn vibe_session(current: &Path) -> Vec<Row> {
 		..Default::default()
 	};
 	if row.requests + row.input + row.output > 0 {
-		sums.add(last, model, row);
+		sums.add_as(role, last, model, row);
 	}
 	sums.rows()
 }
@@ -591,34 +898,33 @@ fn sqlite(db: &Path, query: &str) -> Vec<Value> {
 /// Copilot CLI keeps everything in SQLite.
 pub(crate) fn copilot(db: &Path) -> Vec<Row> {
 	let query = "select 'r' k, strftime('%s', e.created_at) ts, model m, input_tokens i, cache_read_tokens c, \
-	             output_tokens o, 0 p, 0 w, s.cwd d from assistant_usage_events e left join sessions s on s.id = e.session_id \
-	             union all select 't', strftime('%s', timestamp), '', 0, 0, 0, user_message <> '', \
-	             length(cast(coalesce(assistant_response, '') as blob)), s.cwd from turns t left join sessions s on s.id = t.session_id \
-	             union all select 's', strftime('%s', created_at), '', 0, 0, 0, 0, 0, cwd from sessions";
+	             cache_write_tokens cw, reasoning_tokens t, agent_id is not null a, \
+	             output_tokens o, 0 p, 0 w, s.cwd d, e.session_id s \
+	             from assistant_usage_events e left join sessions s on s.id = e.session_id \
+	             union all select 't', strftime('%s', timestamp), '', 0, 0, 0, 0, 0, 0, user_message <> '', \
+	             length(cast(coalesce(assistant_response, '') as blob)), s.cwd, t.session_id \
+	             from turns t left join sessions s on s.id = t.session_id \
+	             union all select 's', strftime('%s', created_at), '', 0, 0, 0, 0, 0, 0, 0, 0, cwd, id from sessions";
 	let mut sums = Sums::default();
 	for e in &sqlite(db, query) {
 		let ts = e["ts"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0);
 		let n = |k: &str| e[k].as_u64().unwrap_or(0);
-		sums.project = e["d"].as_str().unwrap_or_default().to_string();
-		let row = match e["k"].as_str() {
-			Some("r") => Row {
-				requests: 1,
-				input: n("i"),
-				cached: n("c"),
-				output: n("o"),
-				..Default::default()
-			},
-			Some("t") => Row {
-				prompts: n("p"),
-				written: n("w"),
-				..Default::default()
-			},
-			_ => Row {
-				sessions: 1,
-				..Default::default()
-			},
+		let text = |k: &str| e[k].as_str().unwrap_or_default();
+		sums.project = text("d").to_string();
+		sums.session = text("s").to_string();
+		let row = Row {
+			requests: u64::from(e["k"] == "r"),
+			prompts: n("p"),
+			input: n("i"),
+			cached: n("c"),
+			cache_write: n("cw"),
+			output: n("o"),
+			thinking: n("t"),
+			written: n("w"),
+			..Default::default()
 		};
-		sums.add(ts, e["m"].as_str().unwrap_or(""), row);
+		let role = if n("a") == 1 { "subagent" } else { "" };
+		sums.add_as(role, ts, text("m"), row);
 	}
 	sums.rows()
 }
@@ -629,13 +935,11 @@ pub(crate) fn chat_db(db: &Path) -> Vec<Row> {
 	             length(cast(content as blob)) w from chat_messages where role in ('user', 'assistant') \
 	             order by timestamp";
 	let mut sums = Sums::default();
-	let mut sessions = HashSet::new();
 	for e in &sqlite(db, query) {
 		let ts = e["ts"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0);
+		sums.session = e["s"].as_str().unwrap_or_default().to_string();
 		if e["k"] == "user" {
-			let new = sessions.insert(e["s"].as_str().unwrap_or_default().to_string());
 			let row = Row {
-				sessions: u64::from(new),
 				prompts: 1,
 				..Default::default()
 			};
@@ -678,10 +982,11 @@ pub fn studio_rows(records: &[stats::Record]) -> Vec<Row> {
 		.collect()
 }
 
-/// Every machine's rows and the Studio's, for screens that sum across all of them.
+/// Every machine's rows and the Studio's with their list prices, for screens that sum across all of them.
 pub fn all_rows(summaries: &[Summary], records: &[stats::Record]) -> Vec<Row> {
 	let mut rows: Vec<Row> = summaries.iter().flat_map(|s| s.rows.iter().cloned()).collect();
 	rows.extend(studio_rows(records));
+	prices::fill(&mut rows, &config::load().prices);
 	rows
 }
 
@@ -694,6 +999,8 @@ pub struct Summary {
 	pub pulled_by: String,
 	/// When the logs were read, unix seconds.
 	pub scanned: i64,
+	/// `READERS` of the program that read them; 0 for a 1.0.
+	pub readers: u32,
 	pub sources: Vec<Source>,
 	pub rows: Vec<Row>,
 }
@@ -709,9 +1016,11 @@ pub struct Source {
 }
 
 /// Bump when a reader counts something new: logs that still exist are read again, deleted ones keep their rows.
-const READERS: u32 = 2;
+const READERS: u32 = 3;
+/// The first version whose rows know their session, cache writes, thinking and advisors.
+const DETAILED: u32 = 3;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 struct Cached {
 	agent: String,
 	size: u64,
@@ -721,7 +1030,7 @@ struct Cached {
 	rows: Vec<Row>,
 }
 
-fn state() -> PathBuf {
+pub(crate) fn state() -> PathBuf {
 	config("XDG_STATE_HOME", ".local/state").join("local-ai-studio")
 }
 
@@ -729,7 +1038,15 @@ fn dir() -> PathBuf {
 	stats::dir().join("agents")
 }
 
-fn write_atomic(path: &Path, value: &impl Serialize) {
+/// Held while a file is read, changed and written back: threads and both programs do that to the same files. It ends
+/// with the value, or with the program.
+pub(crate) fn lock(path: &Path) -> Option<File> {
+	let _ = std::fs::create_dir_all(path.parent()?);
+	let file = File::create(path.with_extension("lock")).ok()?;
+	file.lock().ok().map(|()| file)
+}
+
+pub(crate) fn write_atomic(path: &Path, value: &impl Serialize) {
 	let Some(parent) = path.parent() else { return };
 	let _ = std::fs::create_dir_all(parent);
 	let temp = parent.join(format!(
@@ -737,12 +1054,118 @@ fn write_atomic(path: &Path, value: &impl Serialize) {
 		std::process::id(),
 		path.file_name().unwrap_or_default().display()
 	));
-	if serde_json::to_vec(value)
-		.ok()
-		.is_some_and(|bytes| std::fs::write(&temp, bytes).is_ok())
-	{
+	let save = |bytes: Vec<u8>| {
+		let mut file = File::create(&temp)?;
+		file.write_all(&bytes)?;
+		file.sync_all()
+	};
+	if serde_json::to_vec(value).is_ok_and(|bytes| save(bytes).is_ok()) {
 		let _ = std::fs::rename(&temp, path);
+	} else {
+		let _ = std::fs::remove_file(&temp);
 	}
+}
+
+/// The rows read before, by log path. They are the only record of logs the apps have deleted, so a cache that cannot
+/// be read is kept under another name instead of being replaced; `None` when even that fails.
+fn read_cache(path: &Path) -> Option<HashMap<String, Cached>> {
+	let bytes = match std::fs::read(path) {
+		Ok(bytes) => bytes,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(HashMap::new()),
+		Err(_) => return None,
+	};
+	serde_json::from_slice(&bytes).ok().or_else(|| {
+		let aside = path.with_extension(format!("unreadable-{}.json", now()));
+		std::fs::rename(path, aside).ok().map(|()| HashMap::new())
+	})
+}
+
+/// The session a log belongs to, from its path: rows read before 1.1 do not say.
+fn session_of(agent: &str, path: &Path) -> String {
+	match agent {
+		"Claude Code" => claude_session(path),
+		"Cursor" => cursor_session(path),
+		"Antigravity" => folder(path, 3),
+		"Vibe" => folder(path, 1),
+		// rollout-DATE-ID.jsonl, where the id is 36 characters long.
+		_ => {
+			let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+			let id = stem.len().checked_sub(36).and_then(|at| stem.get(at..));
+			id.unwrap_or(&stem).to_string()
+		}
+	}
+}
+
+/// Sums what every log and history holds, each thing once.
+fn combine(cache: &HashMap<String, Cached>, whole: &[(String, Vec<Row>)]) -> Vec<Row> {
+	// A resumed or forked Claude session copies the logs of its subagents, so of those with one name the fullest counts.
+	let copied = |path: &str| {
+		let name = path.rsplit('/').next().filter(|n| n.starts_with("agent-"));
+		name.filter(|_| path.contains("/subagents/")).map(String::from)
+	};
+	let mut fullest: HashMap<String, (u64, &str)> = HashMap::new();
+	for (path, log) in cache {
+		if let Some(name) = copied(path) {
+			let this = (log.rows.iter().map(|r| r.output).sum(), path.as_str());
+			let best = fullest.entry(name).or_insert(this);
+			*best = this.max(*best);
+		}
+	}
+	let mut rows: Vec<Row> = Vec::new();
+	for (agent, read) in whole {
+		rows.extend(read.iter().map(|r| Row {
+			agent: agent.clone(),
+			..r.clone()
+		}));
+	}
+	// A history knows every typed prompt of its sessions, also those cleared from a log.
+	let told: HashSet<(String, String)> = rows
+		.iter()
+		.filter(|r| r.prompts > 0 && !r.session.is_empty())
+		.map(|r| (r.agent.clone(), r.session.clone()))
+		.collect();
+	for (path, log) in cache {
+		if copied(path).is_some_and(|name| fullest[&name].1 != path) {
+			continue;
+		}
+		for row in &log.rows {
+			let mut row = Row {
+				agent: log.agent.clone(),
+				..row.clone()
+			};
+			if log.version < DETAILED {
+				row.session = session_of(&log.agent, Path::new(path));
+				row.sessions = 0;
+				row.coarse = row.requests;
+				if path.contains("/subagents/") {
+					row.role = "subagent".into();
+				}
+			}
+			if told.contains(&(row.agent.clone(), row.session.clone())) {
+				row.prompts = 0;
+			}
+			rows.push(row);
+		}
+	}
+	let key = |r: &Row| {
+		(
+			r.agent.clone(),
+			r.day.clone(),
+			r.hour,
+			r.project.clone(),
+			r.session.clone(),
+			r.model.clone(),
+			r.role.clone(),
+		)
+	};
+	let mut sums: BTreeMap<_, Row> = BTreeMap::new();
+	for row in rows {
+		match sums.entry(key(&row)) {
+			Entry::Vacant(new) => _ = new.insert(row),
+			Entry::Occupied(mut same) => same.get_mut().add(&row),
+		}
+	}
+	sums.into_values().collect()
 }
 
 /// Reads every app in [`clis::ALL`] under one home directory: this machine's own (whose apps may move their folders
@@ -753,10 +1176,13 @@ fn read_home(home: &Path, local: bool, cache_path: &Path) -> (Vec<Row>, Vec<Sour
 		Ok(rest) => format!("~/{}", rest.display()),
 		Err(_) => path.display().to_string(),
 	};
-	let mut cache: HashMap<String, Cached> = std::fs::read(cache_path)
-		.ok()
-		.and_then(|bytes| serde_json::from_slice(&bytes).ok())
-		.unwrap_or_default();
+	let _alone = lock(cache_path);
+	// The file has a new name since 1.1: a 1.0 still running would drop what it does not know from the old one.
+	let name = cache_path.file_name().unwrap_or_default().to_string_lossy();
+	let old = cache_path.with_file_name(name.replace("log-sums", "agent-logs"));
+	let known = read_cache(if cache_path.exists() { cache_path } else { &old });
+	let writable = known.is_some();
+	let mut cache = known.unwrap_or_default();
 	let mut sources = Vec::new();
 	let mut small: Vec<(String, Vec<Row>)> = Vec::new();
 	for cli in clis::ALL {
@@ -765,10 +1191,14 @@ fn read_home(home: &Path, local: bool, cache_path: &Path) -> (Vec<Row>, Vec<Sour
 		} else {
 			home.join(cli.home)
 		};
+		let at = |path: &str| match path.strip_prefix("~/") {
+			Some(rest) => home.join(rest),
+			None => base.join(path),
+		};
 		for log in cli.logs {
 			match *log {
 				Log::Files(dir, keep, read) => {
-					let folder = base.join(dir);
+					let folder = at(dir);
 					let files = files_under(&folder, keep);
 					if !files.is_empty() {
 						sources.push(Source {
@@ -802,7 +1232,7 @@ fn read_home(home: &Path, local: bool, cache_path: &Path) -> (Vec<Row>, Vec<Sour
 					}
 				}
 				Log::Whole(file, read) => {
-					let path = base.join(file);
+					let path = at(file);
 					if path.is_file() {
 						sources.push(Source {
 							agent: cli.name.into(),
@@ -831,31 +1261,11 @@ fn read_home(home: &Path, local: bool, cache_path: &Path) -> (Vec<Row>, Vec<Sour
 			}
 		}
 	}
-	write_atomic(cache_path, &cache);
-	// Files an agent has since deleted keep counting: Claude Code prunes transcripts after a month.
-	let mut sums: HashMap<(&str, String, u8, String, String), Row> = HashMap::new();
-	let parts = cache
-		.values()
-		.flat_map(|c| c.rows.iter().map(move |r| (c.agent.as_str(), r)))
-		.chain(
-			small
-				.iter()
-				.flat_map(|(agent, rows)| rows.iter().map(move |r| (agent.as_str(), r))),
-		);
-	for (agent, row) in parts {
-		let key = (agent, row.day.clone(), row.hour, row.model.clone(), row.project.clone());
-		sums.entry(key)
-			.or_insert_with(|| Row {
-				agent: agent.to_string(),
-				day: row.day.clone(),
-				hour: row.hour,
-				model: row.model.clone(),
-				project: row.project.clone(),
-				..Default::default()
-			})
-			.add(row);
+	if writable {
+		write_atomic(cache_path, &cache);
 	}
-	(sums.into_values().collect(), sources)
+	// Logs an agent has since deleted keep counting: Claude Code prunes transcripts after a month.
+	(combine(&cache, &small), sources)
 }
 
 /// Every machine's latest summary. Each machine writes only its own file, and a machine fetched by two others
@@ -874,7 +1284,10 @@ pub fn load_from(dir: &Path) -> Vec<Summary> {
 		.filter_map(|e| std::fs::read(e.path()).ok())
 		.flat_map(|bytes| serde_json::from_slice::<Vec<Summary>>(&bytes).unwrap_or_default())
 		.filter(|s| !s.host.is_empty() && s.scanned > 0);
-	for summary in all {
+	for mut summary in all {
+		if summary.readers < DETAILED {
+			summary.rows.iter_mut().for_each(|r| r.coarse = r.requests);
+		}
 		if newest
 			.get(&summary.host)
 			.is_none_or(|known| known.scanned < summary.scanned)
@@ -887,10 +1300,13 @@ pub fn load_from(dir: &Path) -> Vec<Summary> {
 	summaries
 }
 
+/// Puts new summaries into this machine's file and returns every machine's.
 fn publish(host: &str, mut mine: Vec<Summary>) -> Vec<Summary> {
-	// Machines this one fetched before stay in its file even while they are out of reach.
+	let _alone = lock(&state().join("published"));
+	// Its own and those it fetched before stay, also while a machine is out of reach.
 	for known in load() {
-		if !known.pulled_by.is_empty() && !mine.iter().any(|m| m.host == known.host) {
+		let kept = known.host == host || !known.pulled_by.is_empty();
+		if kept && !mine.iter().any(|m| m.host == known.host) {
 			mine.push(known);
 		}
 	}
@@ -904,7 +1320,7 @@ fn now() -> i64 {
 
 /// Reads this machine's agent logs, publishes its sums, and returns every machine's.
 pub fn scan(host: &str) -> Vec<Summary> {
-	let (mut rows, sources) = read_home(&home(), true, &state().join("agent-logs.json"));
+	let (mut rows, sources) = read_home(&home(), true, &state().join("log-sums.json"));
 	rows.iter_mut().for_each(|r| r.host = host.to_string());
 	publish(
 		host,
@@ -912,6 +1328,7 @@ pub fn scan(host: &str) -> Vec<Summary> {
 			host: host.to_string(),
 			pulled_by: String::new(),
 			scanned: now(),
+			readers: READERS,
 			sources,
 			rows,
 		}],
@@ -967,7 +1384,10 @@ fn fetch(host: &str, remote: &RemoteMachine) -> Option<Summary> {
 	for cli in clis::ALL {
 		for log in cli.logs {
 			let (Log::Files(path, ..) | Log::Whole(path, _)) = *log;
-			let at = format!("{}/{path}", cli.home);
+			let at = match path.strip_prefix("~/") {
+				Some(rest) => rest.to_string(),
+				None => format!("{}/{path}", cli.home),
+			};
 			let at = if root.is_empty() { at } else { format!("{root}./{at}") };
 			if at.ends_with(".db") {
 				sources.push(format!("{}:{at}-wal", remote.name));
@@ -1001,12 +1421,13 @@ fn fetch(host: &str, remote: &RemoteMachine) -> Option<Summary> {
 	if !matches!(status.code(), Some(0 | 23 | 24)) {
 		return None;
 	}
-	let (mut rows, sources) = read_home(&copy, false, &state().join(format!("agent-logs-{machine}.json")));
+	let (mut rows, sources) = read_home(&copy, false, &state().join(format!("log-sums-{machine}.json")));
 	rows.iter_mut().for_each(|r| r.host = machine.clone());
 	Some(Summary {
 		host: machine,
 		pulled_by: host.to_string(),
 		scanned: now(),
+		readers: READERS,
 		sources,
 		rows,
 	})
@@ -1020,10 +1441,8 @@ pub fn pull(host: &str) -> Option<Vec<Summary>> {
 		return None;
 	}
 	let known = load();
-	let mut mine: Vec<Summary> = known.iter().filter(|s| s.host == host).cloned().collect();
-	let before = mine.len();
 	let lower_host = host.to_lowercase();
-	let fetched: Vec<Summary> = std::thread::scope(|scope| {
+	let mut fetched: Vec<Summary> = std::thread::scope(|scope| {
 		let jobs: Vec<_> = remotes
 			.into_iter()
 			.filter(|r| !r.name.is_empty() && r.name.to_lowercase() != lower_host)
@@ -1036,8 +1455,8 @@ pub fn pull(host: &str) -> Option<Vec<Summary>> {
 			.collect();
 		jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
 	});
-	mine.extend(fetched.into_iter().filter(|s| s.host != host));
-	(mine.len() > before).then(|| publish(host, mine))
+	fetched.retain(|s| s.host != host);
+	(!fetched.is_empty()).then(|| publish(host, fetched))
 }
 
 #[cfg(test)]
@@ -1046,16 +1465,129 @@ mod tests {
 
 	fn file(name: &str, text: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("las-agentstats-{}", std::process::id()));
-		std::fs::create_dir_all(&dir).unwrap();
 		let path = dir.join(name);
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 		std::fs::write(&path, text).unwrap();
 		path
+	}
+
+	fn sessions(rows: &[Row]) -> u64 {
+		let mut sum = Sum::default();
+		rows.iter().for_each(|r| sum.add(r));
+		sum.sessions()
 	}
 
 	fn total(rows: &[Row]) -> Row {
 		let mut sum = Row::default();
 		rows.iter().for_each(|r| sum.add(r));
 		Row { last: 0, ..sum }
+	}
+
+	#[test]
+	fn cursor_reads_times_and_exact_tokens() {
+		let at = |text: &str| cursor_time(&format!("x<timestamp>{text}</timestamp>y"));
+		let utc = rfc3339("2026-12-20T02:47:00Z");
+		assert_eq!(at("Sunday, Dec 20, 2026, 3:47 AM (UTC+1)"), Some(utc));
+		assert_eq!(at("Sunday, Dec 20, 2026, 8:17 AM (UTC+5:30)"), Some(utc));
+		assert_eq!(at("Saturday, Dec 19, 2026, 9:47 PM (UTC-5)"), Some(utc));
+		assert_eq!(at("yesterday"), None);
+
+		let dir = std::env::temp_dir().join(format!("las-cursor-{}/chat-1", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("meta.json"), r#"{"workspacePaths":["/work/a"]}"#).unwrap();
+		let usage = dir.join("usage.json");
+		std::fs::write(
+			&usage,
+			r#"{"session":{"inputTokens":9},"turns":[{"endedAt":"2026-12-20T02:47:00Z","modelUsage":{"grok-4.7":{"inputTokens":9,"cachedReadTokens":7,"outputTokens":4,"reasoningTokens":3,"modelCalls":2}}}]}"#,
+		)
+		.unwrap();
+		let rows = cursor_usage(&usage);
+		let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+		assert_eq!(
+			(
+				rows[0].session.as_str(),
+				rows[0].project.as_str(),
+				rows[0].model.as_str()
+			),
+			("chat-1", "/work/a", "grok-4.7")
+		);
+		let r = &rows[0];
+		assert_eq!((r.requests, r.input, r.cached, r.output, r.thinking), (2, 9, 7, 4, 3));
+	}
+
+	#[test]
+	fn claude_counts_what_an_advisor_used_under_its_own_model() {
+		let text = r#"{"type":"user","timestamp":"2026-10-30T10:00:00Z","origin":{"kind":"human"},"message":{"content":"hi"}}
+{"type":"user","timestamp":"2026-10-30T10:00:00Z","origin":{"kind":"task-notification"},"message":{"content":"done"}}
+{"type":"user","timestamp":"2026-10-30T10:00:00Z","message":{"content":[{"type":"tool_result","content":"x"}]}}
+{"type":"user","timestamp":"2026-10-30T10:00:00Z","isMeta":true,"message":{"content":"note"}}
+{"type":"assistant","timestamp":"2026-10-30T10:00:00Z","message":{"id":"a","model":"small","content":[],"usage":{"input_tokens":2,"cache_creation_input_tokens":30,"cache_read_input_tokens":100,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"output_tokens_details":{"thinking_tokens":3},"server_tool_use":{"web_search_requests":1},"iterations":[{"type":"message","model":"small","input_tokens":2,"output_tokens":5},{"type":"advisor_message","model":"big","input_tokens":70,"output_tokens":900}]}}}
+{"type":"assistant","timestamp":"2026-10-30T10:00:00Z","message":{"id":"b","model":"small","content":[],"usage":{"input_tokens":1,"output_tokens":1,"iterations":null,"server_tool_use":null,"output_tokens_details":null}}}"#;
+		let rows = claude_log(&file("advisor.jsonl", text));
+		let of = |model: &str| rows.iter().find(|r| r.model == model).unwrap();
+		let (small, big) = (of("small"), of("big"));
+		assert_eq!((small.requests, small.input, small.output), (2, 133, 6));
+		assert_eq!((small.cache_write, small.cache_write_1h), (30, 20));
+		assert_eq!((small.thinking, small.searches), (3, 1));
+		assert_eq!((big.requests, big.input, big.output), (1, 70, 900));
+		assert_eq!((small.role.as_str(), big.role.as_str()), ("", "advisor"));
+		assert!(rows.iter().all(|r| r.session == "advisor"));
+		assert_eq!(total(&rows).prompts, 1);
+	}
+
+	#[test]
+	fn each_session_prompt_and_copied_log_counts_once() {
+		let row = |session: &str, prompts, output| Row {
+			day: "2026-10-30".into(),
+			session: session.into(),
+			prompts,
+			requests: 1,
+			output,
+			..Default::default()
+		};
+		let log = |version, row: Row| Cached {
+			agent: "Claude Code".into(),
+			version,
+			rows: vec![row],
+			..Default::default()
+		};
+		let cache = HashMap::from([
+			("/p/s1.jsonl".to_string(), log(3, row("s1", 9, 10))),
+			("/p/s2.jsonl".to_string(), log(3, row("s2", 4, 10))),
+			// The copy a resumed session made of its subagent's log, cut short.
+			("/p/s1/subagents/agent-x.jsonl".to_string(), log(3, row("s1", 0, 100))),
+			("/p/s2/subagents/agent-x.jsonl".to_string(), log(3, row("s2", 0, 4))),
+			// Read by an earlier version and deleted since.
+			("/p/s0/subagents/agent-y.jsonl".to_string(), log(1, row("", 0, 1000))),
+		]);
+		let rows = combine(&cache, &[("Claude Code".into(), vec![row("s1", 5, 0)])]);
+		let sum = total(&rows);
+		assert_eq!((sum.output, sum.prompts, sum.coarse), (1120, 5 + 4, 1));
+		assert_eq!(sessions(&rows), 3);
+		let old = rows.iter().find(|r| r.coarse > 0).unwrap();
+		assert_eq!((old.session.as_str(), old.role.as_str()), ("s0", "subagent"));
+	}
+
+	#[test]
+	fn the_cache_is_never_replaced_unread() {
+		let dir = std::env::temp_dir().join(format!("las-cache-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		// As the first release wrote it, under the name it used: no version, and none of the later fields.
+		let (path, first) = (dir.join("log-sums.json"), dir.join("agent-logs.json"));
+		let old = r#"{"/gone.jsonl":{"agent":"Claude Code","size":1,"modified":2,"rows":[{"agent":"","day":"2026-10-01","hour":3,"project":"/w","model":"m","sessions":0,"prompts":0,"requests":7,"input":5,"cached":1,"output":2,"written":3,"last":9}]}}"#;
+		std::fs::write(&first, old).unwrap();
+		assert_eq!(read_home(&dir, false, &path).0[0].requests, 7);
+		assert_eq!(std::fs::read_to_string(&first).unwrap(), old);
+		std::fs::remove_file(&first).unwrap();
+		assert_eq!(read_home(&dir, false, &path).0[0].requests, 7);
+
+		std::fs::write(&path, &old[..40]).unwrap();
+		assert!(read_home(&dir, false, &path).0.is_empty());
+		let mut kept = std::fs::read_dir(&dir).unwrap().flatten();
+		let kept = kept.find(|e| e.file_name().to_string_lossy().contains("unreadable"));
+		assert_eq!(std::fs::read_to_string(kept.unwrap().path()).unwrap(), &old[..40]);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -1071,7 +1603,6 @@ mod tests {
 			block.to_string(),
 			line("b", "claude-opus-5-5"),
 			line("c", "<synthetic>"),
-			r#"{"type":"user","message":{"content":"hi"}}"#.into(),
 		]
 		.join("\n");
 		let rows = claude_log(&file("claude.jsonl", &text));
@@ -1083,6 +1614,7 @@ mod tests {
 				requests: 2,
 				input: 224,
 				cached: 200,
+				cache_write: 20,
 				output: 10,
 				// "hey" on lines a and b, and the second block of a: {"a":1}.
 				written: 3 + 7 + 3,
@@ -1120,19 +1652,15 @@ mod tests {
 	}
 
 	#[test]
-	fn history_counts_prompts_and_new_sessions() {
+	fn history_counts_prompts_and_sessions() {
 		let text = r#"{"timestamp":1793327964896,"sessionId":"x"}
 {"timestamp":1793327965896,"sessionId":"x"}
 not json
 {"timestamp":1793327966896,"sessionId":"y"}"#;
-		let sum = total(&history(
-			&file("history.jsonl", text),
-			"timestamp",
-			true,
-			"sessionId",
-			|_| String::new(),
-		));
-		assert_eq!((sum.prompts, sum.sessions), (3, 2));
+		let rows = history(&file("history.jsonl", text), "timestamp", true, "sessionId", |_| {
+			String::new()
+		});
+		assert_eq!((total(&rows).prompts, sessions(&rows)), (3, 2));
 	}
 
 	#[test]
@@ -1141,6 +1669,10 @@ not json
 		let summary = |host: &str, scanned: i64| Summary {
 			host: host.into(),
 			scanned,
+			rows: vec![Row {
+				requests: 4,
+				..Default::default()
+			}],
 			..Default::default()
 		};
 		std::fs::create_dir_all(dir.join("agents")).unwrap();
@@ -1151,10 +1683,17 @@ not json
 		write("Laptop.json", &[summary("Laptop", 7), summary("Pi", 20)]);
 		// The earlier format, a bare list of rows, was never scanned and is skipped.
 		std::fs::write(dir.join("agents/old.json"), br#"[{"host":"Old","agent":"Codex"}]"#).unwrap();
-		let got: Vec<(String, i64)> = load_from(&dir.join("agents"))
-			.into_iter()
-			.map(|s| (s.host, s.scanned))
-			.collect();
+		let new = Summary {
+			readers: READERS,
+			..summary("New", 1)
+		};
+		write("New.json", &[new]);
+		let mut all = load_from(&dir.join("agents"));
+		// What a 1.0 published lacks the details; the new program's sums have them.
+		let coarse: Vec<u64> = all.iter().map(|s| s.rows[0].coarse).collect();
+		assert_eq!(coarse, [4, 0, 4, 4]);
+		all.retain(|s| s.host != "New");
+		let got: Vec<(String, i64)> = all.into_iter().map(|s| (s.host, s.scanned)).collect();
 		assert_eq!(got, [("Laptop".into(), 7), ("PC".into(), 5), ("Pi".into(), 20)]);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -1192,11 +1731,12 @@ not json
 			r#"{"type":"USER_INPUT","created_at":"2026-11-26T12:40:00Z"}"#,
 		]
 		.join("\n");
-		let rows = antigravity_log(&file("transcript.jsonl", &text));
+		let rows = antigravity_log(&file("chat/.system_generated/logs/transcript.jsonl", &text));
+		assert_eq!(rows[0].session, "chat");
 		let sum = total(&rows);
 		assert_eq!(
 			(
-				sum.sessions,
+				sessions(&rows),
 				sum.prompts,
 				sum.requests,
 				sum.input,
@@ -1235,7 +1775,7 @@ not json
 		let sum = total(&rows);
 		assert_eq!(
 			(
-				sum.sessions,
+				sessions(&rows),
 				sum.prompts,
 				sum.requests,
 				sum.input,
@@ -1270,7 +1810,7 @@ not json
 
 	#[test]
 	fn rows_keep_their_hour_and_project() {
-		let text = r#"{"type":"user","cwd":"/work/a","message":{"content":"hi"}}
+		let text = r#"{"type":"system","cwd":"/work/a","message":{"content":"hi"}}
 {"type":"assistant","cwd":"/work/a/sub","timestamp":"2026-10-30T10:00:00Z","message":{"id":"a","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}
 {"type":"assistant","timestamp":"2026-10-30T13:00:00Z","message":{"id":"b","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}"#;
 		let rows = claude_log(&file("hours.jsonl", text));
@@ -1284,8 +1824,9 @@ not json
 	#[test]
 	fn cursor_counts_user_turns() {
 		let text = "{\"role\":\"user\",\"message\":{}}\n{\"role\":\"assistant\"}\n{\"role\":\"user\"}";
-		let sum = total(&cursor_log(&file("cursor.jsonl", text)));
-		assert_eq!((sum.sessions, sum.prompts, sum.requests), (1, 2, 0));
+		let rows = cursor_log(&file("cursor.jsonl", text));
+		let sum = total(&rows);
+		assert_eq!((sessions(&rows), sum.prompts, sum.requests), (1, 2, 0));
 	}
 
 	#[test]
@@ -1300,10 +1841,11 @@ not json
 			('assistant','2026-10-30 10:01:01','s1','{\"model\":\"m\",\"input_tokens\":3,\"output_tokens\":1}','yes');";
 		let status = Command::new("sqlite3").arg(&path).arg(sql).status().unwrap();
 		assert!(status.success());
-		let sum = total(&chat_db(&path));
+		let rows = chat_db(&path);
+		let sum = total(&rows);
 		let _ = std::fs::remove_file(&path);
 		assert_eq!(
-			(sum.sessions, sum.prompts, sum.requests, sum.input, sum.output),
+			(sessions(&rows), sum.prompts, sum.requests, sum.input, sum.output),
 			(1, 2, 2, 7, 3)
 		);
 		assert_eq!(sum.written, 2 + 3);
