@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use jiff::Timestamp;
 use serde_json::Value;
 use ureq::Agent;
 use ureq::config::ConfigBuilder;
@@ -54,7 +55,10 @@ pub fn streaming(silence: Duration) -> Agent {
 /// `Retry-After` in seconds; it may also be a date.
 fn seconds(retry_after: &str) -> i64 {
 	let text = retry_after.trim();
-	let until = || Some(chrono::DateTime::parse_from_rfc2822(text).ok()?.timestamp() - chrono::Utc::now().timestamp());
+	let until = || {
+		let at = jiff::fmt::rfc2822::parse(text).ok()?.timestamp();
+		Some(at.as_second() - Timestamp::now().as_second())
+	};
 	text.parse().ok().or_else(until).unwrap_or(0).max(0)
 }
 
@@ -109,7 +113,8 @@ mod tests {
 
 	#[test]
 	fn a_wait_is_seconds_or_a_date() {
-		let soon = (chrono::Utc::now() + chrono::TimeDelta::seconds(600)).to_rfc2822();
+		let soon = jiff::ZonedDateTime::now() + jiff::SignedDuration::from_secs(600);
+		let soon = jiff::fmt::rfc2822::to_string(&soon).unwrap();
 		assert!((595..=600).contains(&seconds(&soon)));
 		assert_eq!(
 			(seconds(" 90 "), seconds("Tue, 01 Dec 2020 10:00:00 GMT"), seconds("?")),

@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike};
+use jiff::civil::{Date, DateTime, Time};
+use jiff::{ToSpan, ZonedDateTime};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -16,7 +17,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agentstats::{self, Row, Sum, Summary};
 use crate::md::{BLUE, DIM, GRAY, TEAL, TEXT, YELLOW};
-use crate::stats::Record;
+use crate::stats::{self, Record};
 use crate::statsview::{self, bytes, compact, place, when};
 use crate::usage;
 
@@ -121,8 +122,8 @@ impl Dim {
 					format!("{id} {} {folder}", r.agent)
 				})
 			}
-			Dim::Month => parse_day(&format!("{value}-01")).map_or(value.into(), |d| d.format("%B %Y").to_string()),
-			Dim::Day => parse_day(value).map_or(value.into(), |d| d.format("%a %-d %b %Y").to_string()),
+			Dim::Month => parse_day(&format!("{value}-01")).map_or(value.into(), |d| d.strftime("%B %Y").to_string()),
+			Dim::Day => parse_day(value).map_or(value.into(), |d| d.strftime("%a %-d %b %Y").to_string()),
 			Dim::Hour => format!("{value}:00"),
 			_ => value.into(),
 		}
@@ -319,26 +320,22 @@ fn in_full(sum: &Sum) -> String {
 	parts.join(" · ")
 }
 
-fn parse_day(text: &str) -> Option<NaiveDate> {
-	NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()
+// Dates end with the year 9999 and `+` stops the program there, so a date from a file is moved with `saturating_add`.
+
+fn parse_day(text: &str) -> Option<Date> {
+	Date::strptime("%Y-%m-%d", text).ok()
 }
 
-fn midnight(day: NaiveDate) -> NaiveDateTime {
-	day.and_time(NaiveTime::MIN)
+fn midnight(day: Date) -> DateTime {
+	day.into()
 }
 
-fn hour_of(at: NaiveDateTime) -> NaiveDateTime {
-	midnight(at.date()) + TimeDelta::hours(i64::from(at.hour()))
+fn hour_of(at: DateTime) -> DateTime {
+	at.date().at(at.hour(), 0, 0, 0)
 }
 
-fn add_months(at: NaiveDateTime, by: i32) -> NaiveDateTime {
-	let months = Months::new(by.unsigned_abs());
-	let moved = if by < 0 {
-		at.checked_sub_months(months)
-	} else {
-		at.checked_add_months(months)
-	};
-	moved.unwrap_or(at)
+fn add_months(at: DateTime, by: i32) -> DateTime {
+	at.saturating_add(by.months())
 }
 
 /// The stretch of time every number covers.
@@ -351,7 +348,7 @@ pub enum Range {
 	Month,
 	All,
 	/// From the first up to, not with, the second.
-	Between(NaiveDateTime, NaiveDateTime),
+	Between(DateTime, DateTime),
 }
 
 impl Range {
@@ -365,35 +362,36 @@ impl Range {
 	];
 
 	/// `None` covers everything, rows without a date too.
-	fn bounds(self, now: NaiveDateTime) -> Option<(NaiveDateTime, NaiveDateTime)> {
+	fn bounds(self, now: DateTime) -> Option<(DateTime, DateTime)> {
 		let today = midnight(now.date());
-		let tomorrow = today + TimeDelta::days(1);
+		let tomorrow = today + 1.day();
 		match self {
 			// The hour that began before the last 24 hours did still overlaps them.
-			Range::Day24 => Some((hour_of(now) - TimeDelta::hours(24), hour_of(now) + TimeDelta::hours(1))),
+			Range::Day24 => Some((hour_of(now) - 24.hours(), hour_of(now) + 1.hour())),
 			Range::Today => Some((today, tomorrow)),
-			Range::Week => Some((tomorrow - TimeDelta::days(7), tomorrow)),
-			Range::Days30 => Some((tomorrow - TimeDelta::days(30), tomorrow)),
-			Range::Month => Some((today - TimeDelta::days(i64::from(today.day0())), tomorrow)),
+			Range::Week => Some((tomorrow - 7.days(), tomorrow)),
+			Range::Days30 => Some((tomorrow - 30.days(), tomorrow)),
+			Range::Month => Some((today.first_of_month(), tomorrow)),
 			Range::All => None,
 			Range::Between(from, to) => Some((from, to)),
 		}
 	}
 
 	/// The part of this range that lies in a stretch of time.
-	fn cut(self, from: NaiveDateTime, to: NaiveDateTime, now: NaiveDateTime) -> Range {
+	fn cut(self, from: DateTime, to: DateTime, now: DateTime) -> Range {
 		let (first, last) = self.bounds(now).unwrap_or((from, to));
 		Range::Between(from.max(first), to.min(last))
 	}
 
 	/// The stretch of the same length before or after this one; whole months step by month.
-	fn step(self, by: i32, now: NaiveDateTime) -> Option<Range> {
+	fn step(self, by: i32, now: DateTime) -> Option<Range> {
 		let (from, to) = self.bounds(now)?;
 		let monthly = midnight(from.date()) == from && from.day() == 1;
 		let (from, to) = if self == Range::Month || monthly && to == add_months(from, 1) {
 			(add_months(from, by), add_months(from, by + 1))
 		} else {
-			(from + (to - from) * by, to + (to - from) * by)
+			let by = to.duration_since(from) * by;
+			(from.checked_add(by).ok()?, to.checked_add(by).ok()?)
 		};
 		(from <= now).then_some(Range::Between(from, to))
 	}
@@ -403,18 +401,18 @@ impl Range {
 			let preset = Range::PRESETS.iter().find(|(r, _)| *r == self);
 			return preset.map_or(String::new(), |(_, name)| (*name).into());
 		};
-		let whole_days = from.time() == NaiveTime::MIN && to.time() == NaiveTime::MIN;
-		let last = to - TimeDelta::seconds(1);
+		let whole_days = from.time() == Time::midnight() && to.time() == Time::midnight();
+		let last = to.saturating_sub(1.second());
 		if from.day() == 1 && whole_days && to == add_months(from, 1) {
-			from.format("%B %Y").to_string()
+			from.strftime("%B %Y").to_string()
 		} else if whole_days && last.date() == from.date() {
-			from.format("%a %-d %b %Y").to_string()
+			from.strftime("%a %-d %b %Y").to_string()
 		} else if whole_days {
-			format!("{} – {}", from.format("%-d %b"), last.format("%-d %b %Y"))
+			format!("{} – {}", from.strftime("%-d %b"), last.strftime("%-d %b %Y"))
 		} else if last.date() == from.date() {
-			format!("{}–{}", from.format("%a %-d %b %H:%M"), to.format("%H:%M"))
+			format!("{}–{}", from.strftime("%a %-d %b %H:%M"), to.strftime("%H:%M"))
 		} else {
-			format!("{} – {}", from.format("%-d %b %H:%M"), to.format("%-d %b %H:%M"))
+			format!("{} – {}", from.strftime("%-d %b %H:%M"), to.strftime("%-d %b %H:%M"))
 		}
 	}
 
@@ -429,7 +427,7 @@ impl Range {
 			"all" => Range::All,
 			_ => {
 				let (from, to) = text.split_once("..").unwrap_or((text, text));
-				let to = parse_day(to)?.checked_add_days(Days::new(1))?;
+				let to = parse_day(to)?.tomorrow().ok()?;
 				let from = parse_day(from)?;
 				(from < to).then(|| Range::Between(midnight(from), midnight(to)))?
 			}
@@ -458,27 +456,27 @@ impl Bucket {
 		}
 	}
 
-	fn start(self, at: NaiveDateTime) -> NaiveDateTime {
+	fn start(self, at: DateTime) -> DateTime {
 		let day = midnight(at.date());
 		match self {
 			Bucket::Hour => hour_of(at),
 			Bucket::Day => day,
-			Bucket::Week => day - TimeDelta::days(i64::from(at.weekday().num_days_from_monday())),
-			Bucket::Month => day - TimeDelta::days(i64::from(at.day0())),
+			Bucket::Week => day.saturating_sub(at.weekday().to_monday_zero_offset().days()),
+			Bucket::Month => day.first_of_month(),
 		}
 	}
 
-	fn next(self, start: NaiveDateTime) -> NaiveDateTime {
+	fn next(self, start: DateTime) -> DateTime {
 		match self {
-			Bucket::Hour => start + TimeDelta::hours(1),
-			Bucket::Day => start + TimeDelta::days(1),
-			Bucket::Week => start + TimeDelta::days(7),
+			Bucket::Hour => start.saturating_add(1.hour()),
+			Bucket::Day => start.saturating_add(1.day()),
+			Bucket::Week => start.saturating_add(7.days()),
 			Bucket::Month => add_months(start, 1),
 		}
 	}
 
 	/// Every bucket that overlaps a stretch.
-	fn split(self, from: NaiveDateTime, to: NaiveDateTime) -> Vec<(NaiveDateTime, NaiveDateTime)> {
+	fn split(self, from: DateTime, to: DateTime) -> Vec<(DateTime, DateTime)> {
 		let mut at = self.start(from);
 		let mut all = Vec::new();
 		while at < to {
@@ -490,18 +488,18 @@ impl Bucket {
 	}
 
 	/// What stands under a bar.
-	fn axis(self, start: NaiveDateTime) -> String {
+	fn axis(self, start: DateTime) -> String {
 		let form = match self {
 			Bucket::Hour if start.hour() > 0 => "%H:%M",
 			Bucket::Month => "%b %Y",
 			_ => "%-d %b",
 		};
-		start.format(form).to_string()
+		start.strftime(form).to_string()
 	}
 
-	fn label(self, start: NaiveDateTime) -> String {
+	fn label(self, start: DateTime) -> String {
 		match self {
-			Bucket::Week => format!("week of {}", start.format("%-d %b %Y")),
+			Bucket::Week => format!("week of {}", start.strftime("%-d %b %Y")),
 			_ => Range::Between(start, self.next(start)).label(),
 		}
 	}
@@ -649,23 +647,23 @@ pub struct Stats {
 	back: Vec<Place>,
 	limit: usize,
 	scroll: usize,
-	rows: Vec<(NaiveDateTime, Row)>,
+	rows: Vec<(DateTime, Row)>,
 	/// Which of `SERIES` a value wears; it keeps the colour while filters come and go.
 	colours: HashMap<(Dim, String), usize>,
-	bars: Vec<(NaiveDateTime, NaiveDateTime)>,
+	bars: Vec<(DateTime, DateTime)>,
 	local: Vec<(Dim, String)>,
 	hits: Vec<(Rect, Hit)>,
 	hover: Option<Position>,
 	/// The first and last bar of a stretch being marked.
 	drag: Option<(usize, usize)>,
 	/// The time the screen shows, so that a click means what it says there.
-	now: NaiveDateTime,
+	now: DateTime,
 }
 
 impl Default for Stats {
 	fn default() -> Stats {
 		Stats {
-			now: Local::now().naive_local(),
+			now: ZonedDateTime::now().datetime(),
 			view: View::Usage,
 			range: Range::Days30,
 			bucket: None,
@@ -688,11 +686,11 @@ impl Default for Stats {
 	}
 }
 
-fn timed(rows: Vec<Row>) -> Vec<(NaiveDateTime, Row)> {
+fn timed(rows: Vec<Row>) -> Vec<(DateTime, Row)> {
 	rows.into_iter()
 		.map(|r| {
 			let day = parse_day(&r.day).map(midnight);
-			let at = day.map_or(NaiveDateTime::MIN, |d| d + TimeDelta::hours(i64::from(r.hour)));
+			let at = day.map_or(DateTime::MIN, |d| d.saturating_add(i64::from(r.hour).hours()));
 			(at, r)
 		})
 		.collect()
@@ -940,7 +938,7 @@ impl Stats {
 			let day = parse_day(&value).map(midnight);
 			let month = parse_day(&format!("{value}-01")).map(midnight);
 			match (dim, day, month) {
-				(Dim::Day, Some(day), _) => s.range = s.range.cut(day, day + TimeDelta::days(1), now),
+				(Dim::Day, Some(day), _) => s.range = s.range.cut(day, Bucket::Day.next(day), now),
 				(Dim::Month, _, Some(month)) => s.range = s.range.cut(month, add_months(month, 1), now),
 				_ => s.filters.push((dim, value)),
 			}
@@ -1196,10 +1194,10 @@ impl Stats {
 	}
 
 	pub fn draw(&mut self, frame: &mut Frame, area: Rect, live: &Live) {
-		self.draw_at(frame, area, live, Local::now().naive_local());
+		self.draw_at(frame, area, live, ZonedDateTime::now().datetime());
 	}
 
-	fn draw_at(&mut self, frame: &mut Frame, area: Rect, live: &Live, now: NaiveDateTime) {
+	fn draw_at(&mut self, frame: &mut Frame, area: Rect, live: &Live, now: DateTime) {
 		self.now = now;
 		self.hits.clear();
 		self.bars.clear();
@@ -1377,12 +1375,12 @@ impl Stats {
 		&mut self,
 		frame: &mut Frame,
 		area: Rect,
-		all: &[(NaiveDateTime, Row)],
+		all: &[(DateTime, Row)],
 		live: &Live,
-		now: NaiveDateTime,
+		now: DateTime,
 	) -> Option<String> {
 		let bounds = self.range.bounds(now);
-		let picked: Vec<&(NaiveDateTime, Row)> = all
+		let picked: Vec<&(DateTime, Row)> = all
 			.iter()
 			.filter(|(at, r)| bounds.is_none_or(|(from, to)| (from..to).contains(at)) && matches(&self.filters, r))
 			.collect();
@@ -1495,17 +1493,17 @@ impl Stats {
 		&mut self,
 		frame: &mut Frame,
 		area: Rect,
-		picked: &[&(NaiveDateTime, Row)],
-		bounds: Option<(NaiveDateTime, NaiveDateTime)>,
-		now: NaiveDateTime,
+		picked: &[&(DateTime, Row)],
+		bounds: Option<(DateTime, DateTime)>,
+		now: DateTime,
 		series: &[(String, Color)],
 	) -> Option<String> {
 		if area.height == 0 {
 			return None;
 		}
-		let dated = || picked.iter().map(|(at, _)| *at).filter(|at| *at > NaiveDateTime::MIN);
+		let dated = || picked.iter().map(|(at, _)| *at).filter(|at| *at > DateTime::MIN);
 		let (from, to) = bounds.unwrap_or_else(|| {
-			let end = midnight(now.date()) + TimeDelta::days(1);
+			let end = midnight(now.date()) + 1.day();
 			(dated().min().unwrap_or(now), end)
 		});
 		let inner = Block::bordered().inner(area);
@@ -1632,8 +1630,8 @@ impl Stats {
 	}
 
 	/// The chosen stretch per bar, or a fitting one; always coarse enough for every bar to have a column.
-	fn bucket_for(&self, from: NaiveDateTime, to: NaiveDateTime, width: u16) -> Bucket {
-		let hours = (to - from).num_hours();
+	fn bucket_for(&self, from: DateTime, to: DateTime, width: u16) -> Bucket {
+		let hours = to.duration_since(from).as_hours();
 		let wanted = self.bucket.unwrap_or(match hours {
 			0..=50 => Bucket::Hour,
 			51..=2_900 => Bucket::Day,
@@ -1839,11 +1837,10 @@ impl Stats {
 		frame.render_widget(frame_of(false).title(title(&words)), chart);
 		let inner = Block::bordered().inner(chart);
 		let windows = &limit.windows[limit.windows.len().saturating_sub(usize::from(inner.width / 4))..];
-		let day = |ts: i64| Local.timestamp_opt(ts, 0).single();
 		let bars: Vec<Bar> = windows
 			.iter()
 			.map(|(resets, peak)| Bar {
-				axis: day(*resets).map_or(String::new(), |t| t.format("%-d %b").to_string()),
+				axis: stats::local(*resets).map_or(String::new(), |t| t.strftime("%-d %b").to_string()),
 				parts: vec![(SERIES[0], *peak)],
 				value: statsview::percent(*peak),
 			})
@@ -1864,9 +1861,9 @@ impl Stats {
 		})
 	}
 
-	fn draw_local(&mut self, frame: &mut Frame, area: Rect, live: &Live, now: NaiveDateTime) -> Option<String> {
+	fn draw_local(&mut self, frame: &mut Frame, area: Rect, live: &Live, now: DateTime) -> Option<String> {
 		let bounds = self.range.bounds(now);
-		let at = |r: &Record| Local.timestamp_opt(r.ts, 0).single().map(|t| t.naive_local());
+		let at = |r: &Record| stats::local(r.ts).map(|t| t.datetime());
 		let records: Vec<Record> = live
 			.records
 			.iter()
@@ -1899,10 +1896,10 @@ impl Stats {
 			self.hits.push((spot, Hit::Local(i)));
 		}
 
-		let chats: Vec<NaiveDateTime> = records.iter().filter(|r| r.is_chat()).filter_map(at).collect();
+		let chats: Vec<DateTime> = records.iter().filter(|r| r.is_chat()).filter_map(at).collect();
 		let (from, to) = bounds.unwrap_or_else(|| {
 			let first = chats.iter().min().copied().unwrap_or(now);
-			(first, midnight(now.date()) + TimeDelta::days(1))
+			(first, midnight(now.date()) + 1.day())
 		});
 		let inner = Block::bordered().inner(chart);
 		let bucket = self.bucket_for(from, to, inner.width);
@@ -1940,13 +1937,7 @@ impl Stats {
 	}
 
 	/// Where the numbers come from and what they leave out.
-	fn draw_sources(
-		&mut self,
-		frame: &mut Frame,
-		area: Rect,
-		live: &Live,
-		rows: &[(NaiveDateTime, Row)],
-	) -> Option<String> {
+	fn draw_sources(&mut self, frame: &mut Frame, area: Rect, live: &Live, rows: &[(DateTime, Row)]) -> Option<String> {
 		let gray = |words: String| Span::styled(words, Style::new().fg(GRAY));
 		let mut lines: Vec<Line> = Vec::new();
 		for s in live.summaries.unwrap_or_default() {
@@ -2026,7 +2017,7 @@ pub const REPORT_HELP: &str =
   RANGE  24h, today, 7d, 30d (default), month, all, 2026-12-01 or 2026-12-01..2026-12-07";
 
 /// The numbers of the Usage view as text, for scripts.
-pub fn report(rows: Vec<Row>, args: &[String], now: NaiveDateTime) -> Result<String, String> {
+pub fn report(rows: Vec<Row>, args: &[String], now: DateTime) -> Result<String, String> {
 	let dim_named = |name: &str| Dim::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(name));
 	let (mut by, mut range, mut filters, mut json) = (Dim::App, Range::Days30, Vec::new(), false);
 	let mut args = args.iter();
@@ -2072,8 +2063,8 @@ pub fn report(rows: Vec<Row>, args: &[String], now: NaiveDateTime) -> Result<Str
 		};
 		let answer = serde_json::json!({
 			"by": by.name().to_lowercase(),
-			"from": bounds.map(|b| b.0.to_string()),
-			"to": bounds.map(|b| b.1.to_string()),
+			"from": bounds.map(|b| b.0.strftime("%Y-%m-%d %H:%M:%S").to_string()),
+			"to": bounds.map(|b| b.1.strftime("%Y-%m-%d %H:%M:%S").to_string()),
 			"rows": groups.iter().map(|g| object(&g.key, &g.sum)).collect::<Vec<_>>(),
 			"total": object("total", &total),
 		});
@@ -2110,8 +2101,8 @@ mod tests {
 
 	use super::*;
 
-	fn at(day: &str, hour: u32) -> NaiveDateTime {
-		midnight(parse_day(day).unwrap()) + TimeDelta::hours(i64::from(hour))
+	fn at(day: &str, hour: u32) -> DateTime {
+		midnight(parse_day(day).unwrap()) + i64::from(hour).hours()
 	}
 
 	fn row(app: &str, model: &str, day: &str, hour: u8, output: u64) -> Row {
@@ -2290,7 +2281,7 @@ mod tests {
 
 	#[test]
 	fn ranges_cover_the_right_hours() {
-		let now = at("2026-11-28", 14) + TimeDelta::minutes(30);
+		let now = at("2026-11-28", 14) + 30.minutes();
 		let inside = |range: Range, day: &str, hour| {
 			let (from, to) = range.bounds(now).unwrap();
 			(from..to).contains(&at(day, hour))
@@ -2303,6 +2294,11 @@ mod tests {
 		let october = Range::Between(at("2026-10-01", 0), at("2026-11-01", 0));
 		assert_eq!(Range::Month.step(-1, now), Some(october));
 		assert_eq!(october.label(), "October 2026");
+		// The calendar ends with the year 9999, in a damaged log too.
+		assert_eq!(Range::parse("9999-12-31"), None);
+		let last = at("9999-12-31", 0);
+		assert_eq!(Bucket::Day.split(last, Bucket::Day.next(last)).len(), 1);
+		assert_eq!(timed(vec![row("a", "m", "9999-12-31", 255, 1)])[0].0, DateTime::MAX);
 		// There is nothing after today.
 		assert_eq!(Range::Today.step(1, now), None);
 	}

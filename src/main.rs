@@ -18,6 +18,7 @@ use local_ai_studio::{agentstats, config, md, stats, statsview, usage};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use jiff::Timestamp;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -835,7 +836,7 @@ impl App {
 		if self.chat_id.is_some() {
 			return;
 		}
-		let now = chrono::Utc::now();
+		let now = Timestamp::now();
 		let host: String = self
 			.host
 			.chars()
@@ -844,10 +845,10 @@ impl App {
 		self.chat_id = Some(format!(
 			"{}-{}-{}",
 			host,
-			now.format("%Y%m%dT%H%M%S%.9fZ"),
+			now.strftime("%Y%m%dT%H%M%S%.9fZ"),
 			std::process::id()
 		));
-		self.chat_started = Some(now.to_rfc3339());
+		self.chat_started = Some(now.to_string());
 		self.chat_saved_at = None;
 	}
 
@@ -915,7 +916,7 @@ impl App {
 			"chat_id": id,
 			"host": self.host,
 			"created_at": self.chat_started,
-			"updated_at": chrono::Utc::now().to_rfc3339(),
+			"updated_at": Timestamp::now().to_string(),
 			"complete": complete,
 			"settings": {
 				"model": self.settings.model,
@@ -935,7 +936,7 @@ impl App {
 	}
 
 	fn record(&mut self, mut record: stats::Record) {
-		record.ts = chrono::Utc::now().timestamp();
+		record.ts = Timestamp::now().as_second();
 		record.host = self.host.clone();
 		if let Err(e) = stats::append(&record) {
 			self.messages
@@ -1075,7 +1076,7 @@ impl App {
 
 	fn system_prompt(&self) -> String {
 		// Day precision only: a prompt that changes every minute would defeat Ollama's prompt cache.
-		let date = chrono::Local::now().format("%A %Y-%m-%d");
+		let date = jiff::ZonedDateTime::now().strftime("%A %Y-%m-%d");
 		let host = &self.host;
 		let env_desc = detect_environment();
 		let cfg = config::load();

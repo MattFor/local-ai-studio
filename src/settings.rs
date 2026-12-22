@@ -186,7 +186,7 @@ fn remember_managed_in(path: &Path, fact: &str) -> std::io::Result<(bool, usize)
 	if fact.is_empty() || all.iter().any(|f| memory_key(f) == key) {
 		return Ok((false, 0));
 	}
-	all.push(format!("{} {fact}", chrono::Local::now().format("%Y-%m-%d")));
+	all.push(format!("{} {fact}", jiff::ZonedDateTime::now().strftime("%Y-%m-%d")));
 	let (all, pruned) = compact_facts(all);
 	write_facts(path, &all)?;
 	Ok((true, pruned))

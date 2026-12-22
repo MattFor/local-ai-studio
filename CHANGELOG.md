@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Dates and times use the `jiff` library. `chrono`, used before, is no longer maintained.
+
 ## [1.1.0] - 02:21 CET 22-12-2026
 
 ### Added

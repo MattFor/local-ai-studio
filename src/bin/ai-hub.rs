@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, TimeZone};
+use jiff::ZonedDateTime;
 use local_ai_studio::clis::{self, Cli};
 use local_ai_studio::config::{self, Config};
 use local_ai_studio::explorer::{self, Live, Stats};
@@ -1126,7 +1126,7 @@ impl Hub {
 		let line = Line::from(vec![
 			Span::styled(" AI hub", Style::new().fg(BLUE).add_modifier(Modifier::BOLD)),
 			Span::styled(
-				format!("  {}  {}  AI ", self.host, Local::now().format("%a %H:%M")),
+				format!("  {}  {}  AI ", self.host, ZonedDateTime::now().strftime("%a %H:%M")),
 				Style::new().fg(GRAY),
 			),
 			Span::styled(state, Style::new().fg(color).add_modifier(Modifier::BOLD)),
@@ -1284,14 +1284,14 @@ impl Hub {
 		}
 		match item.kind {
 			"studio" => {
-				let today = Local::now().date_naive();
+				let today = ZonedDateTime::now().date();
 				let chats: Vec<(i64, u64)> = self
 					.records()
 					.iter()
 					.filter(|r| r.is_chat())
 					.map(|r| (r.ts, r.total_ms))
 					.collect();
-				let on_day = |ts: i64| Local.timestamp_opt(ts, 0).single().map(|d| d.date_naive());
+				let on_day = |ts: i64| stats::local(ts).map(|t| t.date());
 				let count = chats.len();
 				let today_count = chats.iter().filter(|(ts, _)| on_day(*ts) == Some(today)).count();
 				let average = chats.iter().map(|(_, ms)| *ms).sum::<u64>() as f64 / count.max(1) as f64 / 1000.0;
@@ -2130,7 +2130,7 @@ fn main() -> std::io::Result<()> {
 				return Ok(());
 			}
 			let rows = agentstats::all_rows(&agentstats::scan(&hostname()), &stats::load());
-			match explorer::report(rows, &args[1..], Local::now().naive_local()) {
+			match explorer::report(rows, &args[1..], ZonedDateTime::now().datetime()) {
 				Ok(text) => _ = writeln!(std::io::stdout(), "{text}"),
 				Err(why) => {
 					eprintln!("{why}\n{}", explorer::REPORT_HELP);

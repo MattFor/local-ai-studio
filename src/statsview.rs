@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Local, NaiveDate, TimeZone};
+use jiff::ZonedDateTime;
+use jiff::civil::Date;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -32,11 +33,8 @@ pub fn secs(s: f64) -> String {
 	}
 }
 
-fn day(ts: i64) -> NaiveDate {
-	Local
-		.timestamp_opt(ts, 0)
-		.single()
-		.map_or_else(|| Local::now().date_naive(), |t| t.date_naive())
+fn day(ts: i64) -> Date {
+	stats::local(ts).unwrap_or_else(ZonedDateTime::now).date()
 }
 
 pub fn duration(s: f64) -> String {
@@ -110,10 +108,7 @@ fn cards(frame: &mut Frame, area: Rect, values: &[(&str, String)]) {
 }
 
 pub fn when(ts: i64) -> String {
-	Local
-		.timestamp_opt(ts, 0)
-		.single()
-		.map_or(String::new(), |t| t.format("%d %b %H:%M").to_string())
+	stats::local(ts).map_or(String::new(), |t| t.strftime("%d %b %H:%M").to_string())
 }
 
 /// A path under this user's home written with `~`, as the screens show paths.
@@ -333,7 +328,7 @@ pub fn draw(
 		source,
 	);
 
-	let today = Local::now().date_naive();
+	let today = ZonedDateTime::now().date();
 	let sum = |f: fn(&Record) -> u64| all.iter().map(&f).sum::<u64>();
 	let overall = speed(all.iter());
 	let first = mean(
@@ -406,10 +401,7 @@ pub fn draw(
 	let shown = recent_area.height.saturating_sub(3) as usize;
 	*scroll = (*scroll).min(chats.len().saturating_sub(shown));
 	let rows = chats.iter().rev().skip(*scroll).take(shown).map(|r| {
-		let when = Local
-			.timestamp_opt(r.ts, 0)
-			.single()
-			.map_or(String::new(), |t| t.format("%d %b %H:%M").to_string());
+		let when = when(r.ts);
 		let extras = [
 			(r.think, "thought"),
 			(r.searches > 0, "web"),
@@ -455,10 +447,7 @@ pub fn draw(
 	.areas(side);
 	let rows = by_host.iter().map(|(host, rs)| {
 		let last = rs.iter().map(|r| r.ts).max().unwrap_or(0);
-		let last = Local
-			.timestamp_opt(last, 0)
-			.single()
-			.map_or(String::new(), |t| t.format("%d %b %H:%M").to_string());
+		let last = when(last);
 		let mark = if *host == view.host { " (this)" } else { "" };
 		Row::new(vec![
 			Cell::from(format!("{host}{mark}")).style(Style::new().fg(TEAL)),

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -38,7 +40,7 @@ pub struct Row {
 impl Row {
 	/// How old the answer is, and why if there should be a newer one.
 	pub fn read(&self) -> String {
-		let age = match chrono::Utc::now().timestamp() - self.at {
+		let age = match Timestamp::now().as_second() - self.at {
 			_ if self.at == 0 => "never answered".into(),
 			..60 => "just read".into(),
 			age => format!("read {} ago", span(age)),
@@ -80,15 +82,20 @@ fn row(service: &str, label: impl Into<String>, percent: Option<f64>, detail: im
 }
 
 fn when(iso: &str) -> String {
-	DateTime::parse_from_rfc3339(iso)
-		.map(|t| format!("resets {}", t.with_timezone(&Local).format("%a %d %b %H:%M")))
-		.unwrap_or_default()
+	iso.parse::<Timestamp>()
+		.map_or(String::new(), |t| resets_on(t.as_second()))
 }
 
 fn resets_on(at: i64) -> String {
-	DateTime::from_timestamp(at, 0)
-		.map(|t| format!("resets {}", t.with_timezone(&Local).format("%a %d %b %H:%M")))
-		.unwrap_or_default()
+	stats::local(at).map_or(String::new(), |t| t.strftime("resets %a %d %b %H:%M").to_string())
+}
+
+/// The length of a monthly allowance, which began a month before it resets.
+fn month_before(resets: i64) -> i64 {
+	let start = Timestamp::from_second(resets)
+		.and_then(|t| t.to_zoned_datetime(TimeZone::UTC).checked_sub(1.month()))
+		.map(|t| t.timestamp().as_second());
+	start.ok().filter(|_| resets > 0).map_or(0, |start| resets - start)
 }
 
 fn home() -> PathBuf {
@@ -189,7 +196,7 @@ fn claude_rows(usage: &Value) -> Vec<Row> {
 		};
 		let resets = limit["resets_at"].as_str().unwrap_or("");
 		rows.push(Row {
-			resets: DateTime::parse_from_rfc3339(resets).map_or(0, |t| t.timestamp()),
+			resets: agentstats::rfc3339(resets),
 			// The response names its windows but not their length.
 			window: match group {
 				"session" => 5 * 3600,
@@ -440,13 +447,10 @@ pub(crate) fn copilot() -> Answer {
 	} else {
 		format!("resets {date}")
 	};
-	let reset_day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
-	let midnight = |d: chrono::NaiveDate| d.and_hms_opt(0, 0, 0).map_or(0, |t| t.and_utc().timestamp());
-	let resets = reset_day.map_or(0, midnight);
-	// Premium requests reset monthly, so the window started a month before the reset.
-	let window = reset_day
-		.and_then(|d| d.checked_sub_months(chrono::Months::new(1)))
-		.map_or(0, |start| resets - midnight(start));
+	let resets = Date::strptime("%Y-%m-%d", date)
+		.and_then(|d| d.to_zoned_datetime(TimeZone::UTC))
+		.map_or(0, |t| t.timestamp().as_second());
+	let window = month_before(resets);
 	let mut rows = Vec::new();
 	for (key, label) in [
 		("premium_interactions", "premium requests"),
@@ -621,12 +625,8 @@ fn vibe_rows(account: &Value) -> Vec<Row> {
 		)];
 	};
 	let resets_at = budget["resetAt"].as_str().unwrap_or("");
-	let resets = DateTime::parse_from_rfc3339(resets_at).map_or(0, |t| t.timestamp());
-	// A monthly allowance: the window is the month before the reset.
-	let window = DateTime::parse_from_rfc3339(resets_at)
-		.ok()
-		.and_then(|t| t.checked_sub_months(chrono::Months::new(1)))
-		.map_or(0, |start| resets - start.timestamp());
+	let resets = agentstats::rfc3339(resets_at);
+	let window = month_before(resets);
 	let payg = if budget["paygEnabled"] == true {
 		"pay-as-you-go past 100%"
 	} else {
@@ -720,7 +720,7 @@ fn antigravity_rows(usage: &Value) -> Vec<Row> {
 			};
 			let reset = bucket["reset_time"].as_str().unwrap_or("");
 			rows.push(Row {
-				resets: DateTime::parse_from_rfc3339(reset).map_or(0, |t| t.timestamp()),
+				resets: agentstats::rfc3339(reset),
 				window,
 				..row("Antigravity", label, Some((1.0 - left) * 100.0), when(reset))
 			});
@@ -819,8 +819,7 @@ fn standing(kept: &Kept, now: i64) -> Vec<Row> {
 	for row in &mut rows {
 		row.at = kept.at;
 		if !kept.why.is_empty() {
-			let next = DateTime::from_timestamp(kept.next, 0).map(|t| t.with_timezone(&Local).format("%H:%M"));
-			let next = next.map_or(String::new(), |t| t.to_string());
+			let next = stats::local(kept.next).map_or(String::new(), |t| t.strftime("%H:%M").to_string());
 			// The rows of a service that never answered give the reason themselves.
 			row.note = match kept.at {
 				0 => format!("next try {next}"),
@@ -849,7 +848,7 @@ pub fn fetch() -> Vec<Row> {
 		.ok()
 		.and_then(|bytes| serde_json::from_slice(&bytes).ok())
 		.unwrap_or_default();
-	let now = chrono::Utc::now().timestamp();
+	let now = Timestamp::now().as_second();
 	let parts: Vec<_> = crate::clis::present()
 		.into_iter()
 		.map(|cli| {
@@ -934,7 +933,7 @@ fn pace(percent: f64, resets: i64, window: i64, read: i64, now: i64) -> String {
 	let projected = percent + rate * (resets - read) as f64;
 	let outlook = if projected > 100.0 {
 		let out = read + ((100.0 - percent) / rate) as i64;
-		let at = DateTime::from_timestamp(out, 0).map(|t| t.with_timezone(&Local).format("%a %H:%M").to_string());
+		let at = stats::local(out).map(|t| t.strftime("%a %H:%M").to_string());
 		format!("runs out {} ({} early)", at.unwrap_or_default(), span(resets - out))
 	} else {
 		format!("room for {}%/{unit}", rate_text((100.0 - percent) / left as f64 * per))

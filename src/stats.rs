@@ -5,9 +5,16 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config;
+
+/// A unix time on this machine's clock.
+pub fn local(ts: i64) -> Option<ZonedDateTime> {
+	Some(Timestamp::from_second(ts).ok()?.to_zoned_datetime(TimeZone::system()))
+}
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]

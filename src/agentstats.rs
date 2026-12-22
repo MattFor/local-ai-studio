@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
-use chrono::{DateTime, Local, TimeZone, Timelike};
+use jiff::Timestamp;
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -111,10 +113,7 @@ impl Row {
 
 /// Local date and hour.
 fn day_hour(ts: i64) -> (String, u8) {
-	Local
-		.timestamp_opt(ts, 0)
-		.single()
-		.map_or_else(Default::default, |t| (t.format("%Y-%m-%d").to_string(), t.hour() as u8))
+	stats::local(ts).map_or_else(Default::default, |t| (t.date().to_string(), t.hour() as u8))
 }
 
 /// Bytes of text in content blocks: replies, thinking and tool-call input.
@@ -241,8 +240,8 @@ fn config(var: &str, dir: &str) -> PathBuf {
 	std::env::var_os(var).map_or_else(|| home().join(dir), PathBuf::from)
 }
 
-fn rfc3339(text: &str) -> i64 {
-	DateTime::parse_from_rfc3339(text).map_or(0, |t| t.timestamp())
+pub(crate) fn rfc3339(text: &str) -> i64 {
+	text.parse::<Timestamp>().map_or(0, Timestamp::as_second)
 }
 
 /// Lines as text; unreadable ones are skipped rather than ending the file.
@@ -644,12 +643,13 @@ pub(crate) fn antigravity_log(path: &Path) -> Vec<Row> {
 fn cursor_time(line: &str) -> Option<i64> {
 	let text = line.split_once("<timestamp>")?.1.split_once("</timestamp>")?.0;
 	let (local, zone) = text.split_once(" (UTC")?;
-	let local = chrono::NaiveDateTime::parse_from_str(local, "%A, %b %e, %Y, %I:%M %p").ok()?;
+	let local = DateTime::strptime("%A, %b %e, %Y, %I:%M %p", local).ok()?;
+	let local = local.to_zoned_datetime(TimeZone::UTC).ok()?.timestamp().as_second();
 	let zone = zone.trim_end_matches(')').replace('−', "-");
 	let (hours, minutes) = zone.split_once(':').unwrap_or((&zone, "0"));
 	let ahead = hours.trim_start_matches(['+', '-']).parse::<i64>().unwrap_or(0) * 60 + minutes.parse::<i64>().ok()?;
 	let ahead = if zone.starts_with('-') { -ahead } else { ahead };
-	Some(local.and_utc().timestamp() - ahead * 60)
+	Some(local - ahead * 60)
 }
 
 /// The chat a Cursor transcript belongs to: its own name, or for a subagent's the folder of the chat above it.
@@ -1315,7 +1315,7 @@ fn publish(host: &str, mut mine: Vec<Summary>) -> Vec<Summary> {
 }
 
 fn now() -> i64 {
-	chrono::Utc::now().timestamp()
+	Timestamp::now().as_second()
 }
 
 /// Reads this machine's agent logs, publishes its sums, and returns every machine's.

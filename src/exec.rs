@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use jiff::civil::Time;
+use jiff::{SignedDuration, ZonedDateTime};
+
 use crate::context::Output;
 
 /// How much a request could hurt, which the mode turns into run / ask / sandbox / refuse. Ordered by severity.
@@ -1049,10 +1052,10 @@ ps -eo pid,comm,%mem,rss --sort=-%mem | head -6
 
 /// Seconds until a reminder: "20m", "1h30m", "90s", "1 hour 5 min", a bare number of minutes, or a clock time
 /// ("18:30", the next one). At most a week; None when it cannot be read.
-pub fn remind_delay(when: &str, now: chrono::NaiveTime) -> Option<u64> {
+pub fn remind_delay(when: &str, now: Time) -> Option<u64> {
 	let when = when.trim().to_lowercase();
-	if let Ok(at) = chrono::NaiveTime::parse_from_str(&when, "%H:%M") {
-		return Some((at - now).num_seconds().rem_euclid(86_400) as u64);
+	if let Ok(at) = Time::strptime("%H:%M", &when) {
+		return Some(at.duration_since(now).as_secs().rem_euclid(86_400) as u64);
 	}
 	let (mut total, mut number, mut any) = (0u64, None::<u64>, false);
 	let mut chars = when.chars().peekable();
@@ -1084,7 +1087,7 @@ pub fn remind_delay(when: &str, now: chrono::NaiveTime) -> Option<u64> {
 
 /// A desktop notification later, from a detached shell named local-ai-studio-reminder so it outlives the popup.
 pub fn remind(when: &str, message: &str) -> Output {
-	let Some(secs) = remind_delay(when, chrono::Local::now().time()) else {
+	let Some(secs) = remind_delay(when, ZonedDateTime::now().time()) else {
 		return Output::text(
 			format!("could not read the time {when}"),
 			"Give when as 20m, 1h30m, 90s, 45 (minutes) or a clock time like 18:30, at most a week ahead.",
@@ -1109,13 +1112,13 @@ pub fn remind(when: &str, message: &str) -> Output {
 	if !started {
 		return Output::text("could not set a reminder", "Starting the reminder failed.");
 	}
-	let at = chrono::Local::now() + chrono::Duration::seconds(secs as i64);
+	let at = ZonedDateTime::now() + SignedDuration::from_secs(secs as i64);
 	Output::text(
-		format!("set a reminder for {}", at.format("%H:%M")),
+		format!("set a reminder for {}", at.strftime("%H:%M")),
 		format!(
 			"Reminder set for {} ({secs} s from now): {message}. It pops up as a desktop notification and does not survive \
 			a logout or reboot. List pending ones with pgrep -fa 'local-ai-studio-[r]eminder'.",
-			at.format("%a %H:%M")
+			at.strftime("%a %H:%M")
 		),
 	)
 }
@@ -1177,7 +1180,7 @@ fn backup(file: &Path) {
 	if file.is_file() {
 		let dir = crate::state_dir().join("backups");
 		let _ = std::fs::create_dir_all(&dir);
-		let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+		let stamp = jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
 		let name = file
 			.file_name()
 			.map(|n| n.to_string_lossy().to_string())
@@ -1528,7 +1531,7 @@ mod tests {
 
 	#[test]
 	fn reminder_times() {
-		let now = chrono::NaiveTime::from_hms_opt(17, 0, 0).unwrap();
+		let now = Time::constant(17, 0, 0, 0);
 		assert_eq!(remind_delay("20m", now), Some(1200));
 		assert_eq!(remind_delay("1h30m", now), Some(5400));
 		assert_eq!(remind_delay("1 hour 5 min", now), Some(3900));
