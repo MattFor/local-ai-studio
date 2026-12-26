@@ -6,16 +6,19 @@
 
 A popup chat for local Ollama models, plus a terminal hub for AI services and coding-agent usage.
 
-![A local model answers a bash question in the chat; the hub shows a week of coding-agent usage by app, one app's usage by project, and how much of each plan is left](docs/images/showcase.png)
+![The hub shows a month of token use for five coding agents, then one agent by project, then how much of each plan is left. A local model then answers a bash question in the chat](docs/images/showcase.gif)
+
+Super+R opens a chat with a model that runs on the same computer. The hub beside it answers the other question: which
+coding agent used how many tokens, on which project, and how much of the plan is left.
 
 ## Features
 
-- Chat with a local Ollama model. Each reply shows the model, total time, time to first token and tokens per second.
-- Approval modes: Manual asks before changes, Auto asks before risky actions, Free for all skips prompts, Sandbox isolates commands.
-- Tools: the model can read the previous window, the selection, files, a program's accessibility text, and the web when SearXNG is up.
-- Agents sort files in one folder under `$HOME`. Nothing moves until you accept the plan.
-- See what every coding agent used, by model, project, session or hour, on all your machines. Click or drag to narrow it down.
-- `ai-hub` starts or stops Ollama, launches installed agent CLIs, and shows how much of each plan is left and when it runs out.
+- Chat with a local Ollama model from any window. Each reply shows its total time, the time to the first token and the speed.
+- The model can act: read the previous window or the selection, find and edit files, run commands, fetch pages.
+- Four approval modes. Manual asks before each change, Auto before a risky one, Free for all never, and Sandbox locks commands in.
+- One usage view for Claude Code, Codex, Antigravity, Cursor and Vibe, on every machine: by model, project, session or hour.
+- Plan limits at a glance: how much is left, how fast it goes and when it runs out.
+- Agents that sort a folder. Nothing moves until the plan is accepted.
 
 ## Requirements
 
