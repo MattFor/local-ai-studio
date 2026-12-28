@@ -581,12 +581,7 @@ fn copilot_at(dir: &Path, service: &str, extra: bool) -> Answer {
 			rows.push(Row {
 				resets,
 				window,
-				..row(
-					service,
-					label,
-					Some(100.0 - left),
-					format!("{counted}{overage}{reset}"),
-				)
+				..row(service, label, Some(100.0 - left), format!("{counted}{overage}{reset}"))
 			});
 		}
 	}
@@ -606,8 +601,7 @@ fn cursor_at(dir: &Path, service: &str, extra: bool) -> Answer {
 		.stdin(Stdio::null())
 		.stderr(Stdio::null());
 	if extra {
-		cmd.env("GROK_HOME", dir)
-			.env("CURSOR_CONFIG_DIR", dir.join("cursor"));
+		cmd.env("GROK_HOME", dir).env("CURSOR_CONFIG_DIR", dir.join("cursor"));
 	}
 	let about = cmd
 		.output()
@@ -705,8 +699,7 @@ impl Drop for VibeServer {
 /// Vibe's monthly budget, through its own app server, which holds the login and refreshes it. The session it opens
 /// is the throwaway kind, which Vibe neither saves nor counts.
 pub(crate) fn vibe() -> Answer {
-	let dir = std::env::var_os("VIBE_HOME")
-		.map_or_else(|| home().join(".vibe"), PathBuf::from);
+	let dir = std::env::var_os("VIBE_HOME").map_or_else(|| home().join(".vibe"), PathBuf::from);
 	vibe_at(&dir, "Vibe", false)
 }
 

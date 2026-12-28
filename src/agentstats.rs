@@ -1206,9 +1206,7 @@ fn read_home(home: &Path, local: bool, cache_path: &Path) -> (Vec<Row>, Vec<Sour
 		for (acct, base) in bases {
 			let is_extra = acct != "default";
 			let at = |path: &str| match path.strip_prefix("~/") {
-				Some(rest) if is_extra && cli.id == "cursor" => {
-					base.join(rest.strip_prefix(".grok/").unwrap_or(rest))
-				}
+				Some(rest) if is_extra && cli.id == "cursor" => base.join(rest.strip_prefix(".grok/").unwrap_or(rest)),
 				Some(rest) if !is_extra => home.join(rest),
 				Some(_) => PathBuf::new(),
 				None => base.join(path),
