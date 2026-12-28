@@ -1186,60 +1186,82 @@ fn read_home(home: &Path, local: bool, cache_path: &Path) -> (Vec<Row>, Vec<Sour
 	let mut sources = Vec::new();
 	let mut small: Vec<(String, Vec<Row>)> = Vec::new();
 	for cli in clis::ALL {
-		let base = if local && !cli.home_var.is_empty() {
+		if cli.logs.is_empty() {
+			continue;
+		}
+		let default_base = if local && !cli.home_var.is_empty() {
 			config(cli.home_var, cli.home)
 		} else {
 			home.join(cli.home)
 		};
-		let at = |path: &str| match path.strip_prefix("~/") {
-			Some(rest) => home.join(rest),
-			None => base.join(path),
-		};
-		for log in cli.logs {
-			match *log {
-				Log::Files(dir, keep, read) => {
-					let folder = at(dir);
-					let files = files_under(&folder, keep);
-					if !files.is_empty() {
-						sources.push(Source {
-							agent: cli.name.into(),
-							place: shown(&folder),
-							files: files.len() as u64,
-						});
-					}
-					for path in files {
-						let Ok(meta) = std::fs::metadata(&path) else { continue };
-						let modified = meta
-							.modified()
-							.ok()
-							.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-							.map_or(0, |d| d.as_nanos() as i64);
-						let key = path.display().to_string();
-						if cache
-							.get(&key)
-							.is_some_and(|c| c.size == meta.len() && c.modified == modified && c.version == READERS)
-						{
+		let mut bases: Vec<(String, PathBuf)> = vec![("default".into(), default_base)];
+		for (acct, dir) in clis::account_dirs(cli, home, local).into_iter().skip(1) {
+			let log_base = if cli.id == "agy" {
+				dir.join("antigravity-cli")
+			} else {
+				dir
+			};
+			bases.push((acct, log_base));
+		}
+		for (acct, base) in bases {
+			let is_extra = acct != "default";
+			let at = |path: &str| match path.strip_prefix("~/") {
+				Some(rest) if is_extra && cli.id == "cursor" => {
+					base.join(rest.strip_prefix(".grok/").unwrap_or(rest))
+				}
+				Some(rest) if !is_extra => home.join(rest),
+				Some(_) => PathBuf::new(),
+				None => base.join(path),
+			};
+			for log in cli.logs {
+				match *log {
+					Log::Files(dir, keep, read) => {
+						let folder = at(dir);
+						if folder.as_os_str().is_empty() {
 							continue;
 						}
-						let cached = Cached {
-							agent: cli.name.into(),
-							size: meta.len(),
-							modified,
-							version: READERS,
-							rows: read(&path),
-						};
-						cache.insert(key, cached);
+						let files = files_under(&folder, keep);
+						if !files.is_empty() {
+							sources.push(Source {
+								agent: cli.name.into(),
+								place: shown(&folder),
+								files: files.len() as u64,
+							});
+						}
+						for path in files {
+							let Ok(meta) = std::fs::metadata(&path) else { continue };
+							let modified = meta
+								.modified()
+								.ok()
+								.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+								.map_or(0, |d| d.as_nanos() as i64);
+							let key = path.display().to_string();
+							if cache
+								.get(&key)
+								.is_some_and(|c| c.size == meta.len() && c.modified == modified && c.version == READERS)
+							{
+								continue;
+							}
+							let cached = Cached {
+								agent: cli.name.into(),
+								size: meta.len(),
+								modified,
+								version: READERS,
+								rows: read(&path),
+							};
+							cache.insert(key, cached);
+						}
 					}
-				}
-				Log::Whole(file, read) => {
-					let path = at(file);
-					if path.is_file() {
-						sources.push(Source {
-							agent: cli.name.into(),
-							place: shown(&path),
-							files: 0,
-						});
-						small.push((cli.name.to_string(), read(&path)));
+					Log::Whole(file, read) => {
+						let path = at(file);
+						if !path.as_os_str().is_empty() && path.is_file() {
+							sources.push(Source {
+								agent: cli.name.into(),
+								place: shown(&path),
+								files: 0,
+							});
+							small.push((cli.name.to_string(), read(&path)));
+						}
 					}
 				}
 			}

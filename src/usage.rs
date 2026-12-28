@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -108,19 +108,31 @@ fn claude_config() -> PathBuf {
 		.unwrap_or_else(|| home().join(".claude"))
 }
 
-fn claude_logged_in() -> Option<bool> {
-	let output = Command::new("claude")
-		.args(["auth", "status", "--json"])
+fn claude_logged_in(config_dir: Option<&Path>) -> Option<bool> {
+	let mut cmd = Command::new("claude");
+	cmd.args(["auth", "status", "--json"])
 		.stdin(Stdio::null())
-		.stderr(Stdio::null())
-		.output()
-		.ok()?;
+		.stderr(Stdio::null());
+	if let Some(dir) = config_dir {
+		cmd.env("CLAUDE_CONFIG_DIR", dir);
+	}
+	let output = cmd.output().ok()?;
 	let status: Value = serde_json::from_slice(&output.stdout).ok()?;
 	status["loggedIn"].as_bool()
 }
 
 pub(crate) fn claude() -> Answer {
-	let config = claude_config();
+	claude_at(&claude_config(), "Claude Code", false)
+}
+
+fn claude_at(config: &Path, service: &str, extra: bool) -> Answer {
+	let provider = std::fs::read_to_string(config.join(".provider"))
+		.unwrap_or_default()
+		.trim()
+		.to_string();
+	if provider == "deepseek" {
+		return deepseek_at(config, service);
+	}
 	let token = [config.join(".credentials.json"), config.join(".credentials")]
 		.into_iter()
 		.find_map(|path| {
@@ -129,22 +141,23 @@ pub(crate) fn claude() -> Answer {
 				.and_then(|text| serde_json::from_str::<Value>(&text).ok())
 				.and_then(|value| value["claudeAiOauth"]["accessToken"].as_str().map(String::from))
 		});
+	let cfg_opt = extra.then_some(config);
 	let Some(token) = token else {
-		return Ok(match claude_logged_in() {
+		return Ok(match claude_logged_in(cfg_opt) {
 			Some(true) => vec![row(
-				"Claude Code",
+				service,
 				"signed in",
 				None,
 				"Claude Code is signed in; its usage token is not available to the hub",
 			)],
 			Some(false) => vec![row(
-				"Claude Code",
+				service,
 				"not signed in",
 				None,
 				"Claude Code reports no active login",
 			)],
 			None => vec![row(
-				"Claude Code",
+				service,
 				"status unavailable",
 				None,
 				"could not read Claude Code authentication",
@@ -159,7 +172,7 @@ pub(crate) fn claude() -> Answer {
 	let usage = match http::json(answer) {
 		Ok(usage) => usage,
 		Err(e) if e.status == 401 => {
-			let (label, why) = if claude_logged_in() == Some(true) {
+			let (label, why) = if claude_logged_in(cfg_opt) == Some(true) {
 				(
 					"signed in · usage unavailable",
 					"its usage token needs refreshing; Claude Code does that when it runs",
@@ -167,7 +180,7 @@ pub(crate) fn claude() -> Answer {
 			} else {
 				("login expired", "open Claude Code to refresh its login")
 			};
-			return refused("Claude Code", label, why.into(), 0);
+			return refused(service, label, why.into(), 0);
 		}
 		Err(e) => {
 			let why = match e.status {
@@ -175,13 +188,65 @@ pub(crate) fn claude() -> Answer {
 				0 => e.text,
 				status => format!("the usage service answered HTTP {status}"),
 			};
-			return refused("Claude Code", "signed in · usage unavailable", why, e.retry_after);
+			return refused(service, "signed in · usage unavailable", why, e.retry_after);
 		}
 	};
-	Ok(claude_rows(&usage))
+	Ok(claude_rows_for(service, &usage))
 }
 
+fn deepseek_at(config: &Path, service: &str) -> Answer {
+	let key = std::fs::read_to_string(config.join(".api-key"))
+		.ok()
+		.map(|s| s.trim().to_string())
+		.filter(|s| !s.is_empty())
+		.or_else(|| std::env::var("DEEPSEEK_API_KEY").ok().filter(|s| !s.is_empty()));
+	let Some(key) = key else {
+		return Ok(vec![row(service, "not signed in", None, "no DeepSeek API key")]);
+	};
+	let answer = http::within(Duration::from_secs(10))
+		.get("https://api.deepseek.com/user/balance")
+		.header("Authorization", format!("Bearer {key}"))
+		.header("Accept", "application/json")
+		.call();
+	let body = match http::json(answer) {
+		Ok(v) => v,
+		Err(e) if e.status == 401 => {
+			return refused(service, "invalid key", "DeepSeek rejected the API key".into(), 0);
+		}
+		Err(e) => {
+			let why = if e.status > 0 {
+				format!("DeepSeek answered HTTP {}", e.status)
+			} else {
+				e.text
+			};
+			return refused(service, "balance unavailable", why, e.retry_after);
+		}
+	};
+	let avail = body["is_available"].as_bool().unwrap_or(false);
+	let parts: Vec<String> = body["balance_infos"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|b| {
+			let total = b["total_balance"].as_str()?;
+			let cur = b["currency"].as_str().unwrap_or("");
+			Some(format!("{total} {cur}").trim().to_string())
+		})
+		.collect();
+	let detail = if parts.is_empty() {
+		if avail { "available".into() } else { "empty".into() }
+	} else {
+		format!("{} · {}", parts.join(" · "), if avail { "available" } else { "empty" })
+	};
+	Ok(vec![row(service, "DeepSeek balance", None, detail)])
+}
+
+#[cfg(test)]
 fn claude_rows(usage: &Value) -> Vec<Row> {
+	claude_rows_for("Claude Code", usage)
+}
+
+fn claude_rows_for(service: &str, usage: &Value) -> Vec<Row> {
 	// `limits` is what Claude itself lists; the older per-window keys miss model-scoped limits.
 	let mut rows = Vec::new();
 	for limit in usage["limits"].as_array().into_iter().flatten() {
@@ -203,7 +268,7 @@ fn claude_rows(usage: &Value) -> Vec<Row> {
 				"weekly" => 7 * 86_400,
 				_ => 0,
 			},
-			..row("Claude Code", label, Some(p), when(resets))
+			..row(service, label, Some(p), when(resets))
 		});
 	}
 	let spend = &usage["spend"];
@@ -237,7 +302,7 @@ fn claude_rows(usage: &Value) -> Vec<Row> {
 			.map(|b| format!(" · {b} left"))
 			.unwrap_or_default();
 		rows.push(row(
-			"Claude Code",
+			service,
 			"usage credits",
 			percent,
 			format!("{amount}{balance} · {state}"),
@@ -258,15 +323,10 @@ fn claude_rows(usage: &Value) -> Vec<Row> {
 		})
 		.collect();
 	if !shares.is_empty() {
-		rows.push(row("Claude Code", "weekly went to", None, shares.join(" · ")));
+		rows.push(row(service, "weekly went to", None, shares.join(" · ")));
 	}
 	if rows.is_empty() {
-		vec![row(
-			"Claude Code",
-			"signed in",
-			None,
-			"Claude returned no quota windows",
-		)]
+		vec![row(service, "signed in", None, "Claude returned no quota windows")]
 	} else {
 		rows
 	}
@@ -288,6 +348,10 @@ pub(crate) fn codex() -> Answer {
 	let codex_home = std::env::var_os("CODEX_HOME")
 		.map(PathBuf::from)
 		.unwrap_or_else(|| home().join(".codex"));
+	codex_at(&codex_home, "Codex")
+}
+
+fn codex_at(codex_home: &Path, service: &str) -> Answer {
 	let tokens = std::fs::read_to_string(codex_home.join("auth.json"))
 		.ok()
 		.and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -295,7 +359,7 @@ pub(crate) fn codex() -> Answer {
 		.filter(|tokens| tokens["access_token"].is_string());
 	let Some(tokens) = tokens else {
 		return Ok(vec![row(
-			"Codex",
+			service,
 			"not signed in",
 			None,
 			"Codex has no ChatGPT login on this machine",
@@ -312,7 +376,7 @@ pub(crate) fn codex() -> Answer {
 	let usage = match http::json(answer) {
 		Ok(usage) => usage,
 		Err(e) if e.status == 401 => {
-			return refused("Codex", "login expired", "open Codex to refresh its login".into(), 0);
+			return refused(service, "login expired", "open Codex to refresh its login".into(), 0);
 		}
 		Err(e) => {
 			let why = if e.status > 0 {
@@ -320,13 +384,18 @@ pub(crate) fn codex() -> Answer {
 			} else {
 				e.text
 			};
-			return refused("Codex", "usage unavailable", why, e.retry_after);
+			return refused(service, "usage unavailable", why, e.retry_after);
 		}
 	};
-	Ok(codex_rows(&usage))
+	Ok(codex_rows_for(service, &usage))
 }
 
+#[cfg(test)]
 fn codex_rows(usage: &Value) -> Vec<Row> {
+	codex_rows_for("Codex", usage)
+}
+
+fn codex_rows_for(service: &str, usage: &Value) -> Vec<Row> {
 	let plan = usage["plan_type"].as_str().unwrap_or("");
 	let mut rows = Vec::new();
 	for (key, fallback) in [
@@ -349,7 +418,7 @@ fn codex_rows(usage: &Value) -> Vec<Row> {
 		rows.push(Row {
 			resets: window["reset_at"].as_i64().unwrap_or(0),
 			window: window["limit_window_seconds"].as_i64().unwrap_or(0),
-			..row("Codex", label, Some(p), detail)
+			..row(service, label, Some(p), detail)
 		});
 	}
 	// Code review and model-specific limits have the same shape as the main one.
@@ -373,7 +442,7 @@ fn codex_rows(usage: &Value) -> Vec<Row> {
 				resets: window["reset_at"].as_i64().unwrap_or(0),
 				window: seconds,
 				..row(
-					"Codex",
+					service,
 					format!("{name} {}", window_label(seconds).replace(" window", "")),
 					Some(p),
 					"",
@@ -413,11 +482,11 @@ fn codex_rows(usage: &Value) -> Vec<Row> {
 		} else {
 			String::new()
 		};
-		rows.push(row("Codex", "credits", None, format!("{detail}{resets}")));
+		rows.push(row(service, "credits", None, format!("{detail}{resets}")));
 	}
 	if rows.is_empty() {
 		vec![row(
-			"Codex",
+			service,
 			format!("plan {plan}"),
 			None,
 			"ChatGPT reported no rate limits",
@@ -427,19 +496,51 @@ fn codex_rows(usage: &Value) -> Vec<Row> {
 	}
 }
 
+fn copilot_config_token(dir: &Path) -> Option<String> {
+	let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
+	let stripped: String = raw
+		.lines()
+		.filter(|l| !l.trim_start().starts_with("//"))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let cfg: Value = serde_json::from_str(&stripped).ok()?;
+	cfg["authTokens"]
+		.as_object()?
+		.values()
+		.find_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+}
+
 pub(crate) fn copilot() -> Answer {
-	let out = Command::new("gh")
-		.args(["api", "/copilot_internal/user"])
-		.stdin(Stdio::null())
-		.stderr(Stdio::null())
-		.output();
-	let Some(user) = out
-		.ok()
-		.filter(|o| o.status.success())
-		.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-	else {
+	let dir = std::env::var_os("COPILOT_HOME")
+		.map(PathBuf::from)
+		.unwrap_or_else(|| home().join(".copilot"));
+	copilot_at(&dir, "Copilot", false)
+}
+
+fn copilot_at(dir: &Path, service: &str, extra: bool) -> Answer {
+	let user = if let Some(tok) = copilot_config_token(dir) {
+		let answer = http::within(Duration::from_secs(10))
+			.get("https://api.github.com/copilot_internal/user")
+			.header("Authorization", format!("token {tok}"))
+			.header("Accept", "application/vnd.github+json")
+			.call();
+		http::json(answer).ok()
+	} else {
+		let mut cmd = Command::new("gh");
+		cmd.args(["api", "/copilot_internal/user"])
+			.stdin(Stdio::null())
+			.stderr(Stdio::null());
+		if extra {
+			cmd.env("GH_CONFIG_DIR", dir.join("gh"));
+		}
+		cmd.output()
+			.ok()
+			.filter(|o| o.status.success())
+			.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+	};
+	let Some(user) = user else {
 		let why = "gh gave no answer; it needs to be signed in to GitHub";
-		return refused("Copilot", "unavailable", why.into(), 0);
+		return refused(service, "unavailable", why.into(), 0);
 	};
 	let date = user["quota_reset_date"].as_str().unwrap_or("");
 	let reset = if date.is_empty() {
@@ -462,7 +563,7 @@ pub(crate) fn copilot() -> Answer {
 			continue;
 		}
 		if quota["unlimited"].as_bool() == Some(true) {
-			rows.push(row("Copilot", label, None, "unlimited"));
+			rows.push(row(service, label, None, "unlimited"));
 		} else if let Some(left) = quota["percent_remaining"].as_f64() {
 			// Premium requests are billed as credits: how many of the month's are gone, and whether more may be bought.
 			let counted = match (quota["credits_used"].as_f64(), quota["entitlement"].as_f64()) {
@@ -481,7 +582,7 @@ pub(crate) fn copilot() -> Answer {
 				resets,
 				window,
 				..row(
-					"Copilot",
+					service,
 					label,
 					Some(100.0 - left),
 					format!("{counted}{overage}{reset}"),
@@ -490,32 +591,41 @@ pub(crate) fn copilot() -> Answer {
 		}
 	}
 	if let Some(plan) = user["access_type_sku"].as_str().or(user["copilot_plan"].as_str()) {
-		rows.push(row("Copilot", "plan", None, plan.replace('_', " ")));
+		rows.push(row(service, "plan", None, plan.replace('_', " ")));
 	}
 	Ok(rows)
 }
 
 pub(crate) fn cursor() -> Answer {
-	let about = Command::new("agent")
-		.args(["about", "--format", "json"])
+	cursor_at(&home().join(".grok"), "Cursor", false)
+}
+
+fn cursor_at(dir: &Path, service: &str, extra: bool) -> Answer {
+	let mut cmd = Command::new("agent");
+	cmd.args(["about", "--format", "json"])
 		.stdin(Stdio::null())
-		.stderr(Stdio::null())
+		.stderr(Stdio::null());
+	if extra {
+		cmd.env("GROK_HOME", dir)
+			.env("CURSOR_CONFIG_DIR", dir.join("cursor"));
+	}
+	let about = cmd
 		.output()
 		.ok()
 		.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
 		.unwrap_or_default();
 	if about.is_null() {
-		return refused("Cursor", "plan", "agent gave no answer".into(), 0);
+		return refused(service, "plan", "agent gave no answer".into(), 0);
 	}
 	Ok(match about["subscriptionTier"].as_str() {
 		// Its usage API wants requests signed with the key the CLI keeps in the system keyring.
 		Some(tier) => vec![row(
-			"Cursor",
+			service,
 			format!("plan {}", tier.to_lowercase()),
 			None,
 			"usage and limits only on cursor.com/dashboard",
 		)],
-		None => vec![row("Cursor", "not signed in", None, "run agent login")],
+		None => vec![row(service, "not signed in", None, "run agent login")],
 	})
 }
 
@@ -528,15 +638,17 @@ struct VibeServer {
 }
 
 impl VibeServer {
-	fn start() -> Option<Self> {
+	fn start(vibe_home: Option<&Path>) -> Option<Self> {
 		use std::io::{BufRead, BufReader};
-		let mut child = Command::new("vibe-app-server")
-			.current_dir(std::env::temp_dir())
+		let mut cmd = Command::new("vibe-app-server");
+		cmd.current_dir(std::env::temp_dir())
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.spawn()
-			.ok()?;
+			.stderr(Stdio::null());
+		if let Some(dir) = vibe_home {
+			cmd.env("VIBE_HOME", dir).env("VIBE_TOKEN_STORE", "file");
+		}
+		let mut child = cmd.spawn().ok()?;
 		let stdin = child.stdin.take()?;
 		let stdout = child.stdout.take()?;
 		let (tx, lines) = std::sync::mpsc::channel();
@@ -593,7 +705,13 @@ impl Drop for VibeServer {
 /// Vibe's monthly budget, through its own app server, which holds the login and refreshes it. The session it opens
 /// is the throwaway kind, which Vibe neither saves nor counts.
 pub(crate) fn vibe() -> Answer {
-	let account = VibeServer::start().and_then(|mut server| {
+	let dir = std::env::var_os("VIBE_HOME")
+		.map_or_else(|| home().join(".vibe"), PathBuf::from);
+	vibe_at(&dir, "Vibe", false)
+}
+
+fn vibe_at(dir: &Path, service: &str, extra: bool) -> Answer {
+	let account = VibeServer::start(extra.then_some(dir)).and_then(|mut server| {
 		let start = serde_json::json!({"agentConfig": {"cwd": std::env::temp_dir()}, "kind": "ephemeral"});
 		let session = server.call("session/start", start)?["state"]["session"]["id"]
 			.as_str()?
@@ -601,16 +719,21 @@ pub(crate) fn vibe() -> Answer {
 		Some(server.call("account/read", serde_json::json!({"sessionId": session}))?["account"].clone())
 	});
 	match account.filter(Value::is_object) {
-		Some(account) => Ok(vibe_rows(&account)),
+		Some(account) => Ok(vibe_rows_for(service, &account)),
 		None => Err(Refused {
-			rows: vibe_cached_plan(),
+			rows: vibe_cached_plan(dir, service),
 			why: "Vibe's app server did not answer".into(),
 			wait: 0,
 		}),
 	}
 }
 
+#[cfg(test)]
 fn vibe_rows(account: &Value) -> Vec<Row> {
+	vibe_rows_for("Vibe", account)
+}
+
+fn vibe_rows_for(service: &str, account: &Value) -> Vec<Row> {
 	let plan = account["plan"]["title"]
 		.as_str()
 		.or(account["plan"]["name"].as_str())
@@ -618,7 +741,7 @@ fn vibe_rows(account: &Value) -> Vec<Row> {
 	let budget = &account["budget"];
 	let Some(percent) = budget["usagePercentage"].as_f64() else {
 		return vec![row(
-			"Vibe",
+			service,
 			format!("plan {}", plan.to_lowercase()),
 			None,
 			"no Vibe budget on this login",
@@ -636,7 +759,7 @@ fn vibe_rows(account: &Value) -> Vec<Row> {
 		resets,
 		window,
 		..row(
-			"Vibe",
+			service,
 			"monthly budget",
 			Some(percent),
 			format!("plan {plan} · {payg} · {}", when(resets_at)),
@@ -645,10 +768,8 @@ fn vibe_rows(account: &Value) -> Vec<Row> {
 }
 
 /// What Vibe last cached of its plan, when its app server does not answer.
-fn vibe_cached_plan() -> Vec<Row> {
-	let cache = std::env::var_os("VIBE_HOME")
-		.map_or_else(|| home().join(".vibe"), PathBuf::from)
-		.join("whoami_cache.json");
+fn vibe_cached_plan(dir: &Path, service: &str) -> Vec<Row> {
+	let cache = dir.join("whoami_cache.json");
 	let text = std::fs::read_to_string(cache).unwrap_or_default();
 	let plan = serde_json::from_str::<Value>(&text)
 		.ok()
@@ -657,39 +778,53 @@ fn vibe_cached_plan() -> Vec<Row> {
 		.unwrap_or_default();
 	match plan["plan_name"].as_str() {
 		Some(name) => vec![row(
-			"Vibe",
+			service,
 			format!("plan {}", name.to_lowercase()),
 			None,
 			"budget unavailable: Vibe's app server did not answer",
 		)],
-		None => vec![row("Vibe", "not signed in", None, "run vibe --setup")],
+		None => vec![row(service, "not signed in", None, "run vibe --setup")],
 	}
 }
 
 /// Antigravity's model quota and AI credits, from its own `/usage` and `/credits` commands (no model call).
 pub(crate) fn antigravity() -> Answer {
+	antigravity_at(&home().join(".gemini"), "Antigravity", false)
+}
+
+fn antigravity_at(dir: &Path, service: &str, extra: bool) -> Answer {
 	let ask = |command: &str| {
-		Command::new("agy")
-			.args(["-p", command, "--output-format", "json"])
+		let mut cmd = Command::new("agy");
+		cmd.args(["-p", command, "--output-format", "json"])
 			.current_dir(std::env::temp_dir())
 			.stdin(Stdio::null())
-			.stderr(Stdio::null())
-			.output()
+			.stderr(Stdio::null());
+		if extra {
+			cmd.env("ANTIGRAVITY_GEMINI_DIR", dir)
+				.env("ANTIGRAVITY_APP_DATA_DIR", dir.join("antigravity-cli"))
+				.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+		}
+		cmd.output()
 			.ok()
 			.and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
 			.map(|v| v["command"]["data"].clone())
 	};
 	let Some(usage) = ask("/usage") else {
-		return refused("Antigravity", "quota", "agy did not answer /usage".into(), 0);
+		return refused(service, "quota", "agy did not answer /usage".into(), 0);
 	};
-	let mut rows = antigravity_rows(&usage);
+	let mut rows = antigravity_rows_for(service, &usage);
 	if let Some(left) = ask("/credits").and_then(|c| c["remaining_credits"].as_f64()) {
-		rows.push(row("Antigravity", "AI credits", None, format!("{left:.0} left")));
+		rows.push(row(service, "AI credits", None, format!("{left:.0} left")));
 	}
 	Ok(rows)
 }
 
+#[cfg(test)]
 fn antigravity_rows(usage: &Value) -> Vec<Row> {
+	antigravity_rows_for("Antigravity", usage)
+}
+
+fn antigravity_rows_for(service: &str, usage: &Value) -> Vec<Row> {
 	let mut rows = Vec::new();
 	for group in usage["groups"].as_array().into_iter().flatten() {
 		// "Claude and GPT models" reads "Claude+GPT", "Gemini Models" reads "Gemini".
@@ -708,7 +843,7 @@ fn antigravity_rows(usage: &Value) -> Vec<Row> {
 			let label = format!("{short} {span}");
 			if bucket["disabled"] == true {
 				rows.push(row(
-					"Antigravity",
+					service,
 					label,
 					None,
 					"not counted while the weekly limit is used up",
@@ -722,21 +857,34 @@ fn antigravity_rows(usage: &Value) -> Vec<Row> {
 			rows.push(Row {
 				resets: agentstats::rfc3339(reset),
 				window,
-				..row("Antigravity", label, Some((1.0 - left) * 100.0), when(reset))
+				..row(service, label, Some((1.0 - left) * 100.0), when(reset))
 			});
 		}
 	}
 	if rows.is_empty() {
-		rows.push(row("Antigravity", "quota", None, "agy reported no quota groups"));
+		rows.push(row(service, "quota", None, "agy reported no quota groups"));
 	}
 	rows
 }
 
+fn read_account(id: &str, dir: &Path, service: &str, extra: bool) -> Answer {
+	match id {
+		"claude" => claude_at(dir, service, extra),
+		"codex" => codex_at(dir, service),
+		"copilot" => copilot_at(dir, service, extra),
+		"cursor" => cursor_at(dir, service, extra),
+		"agy" => antigravity_at(dir, service, extra),
+		"vibe" => vibe_at(dir, service, extra),
+		_ => Ok(vec![row(service, "limits", None, "this CLI reports no plan limits")]),
+	}
+}
+
 /// Where each app's numbers come from, for the screen to say.
 pub fn source(service: &str) -> &'static str {
+	let base_name = service.split(" (").next().unwrap_or(service);
 	crate::clis::ALL
 		.iter()
-		.find(|c| c.name == service)
+		.find(|c| c.name == base_name)
 		.and_then(|c| c.plan.map(|p| p.1))
 		.unwrap_or("nothing on this machine reports this CLI's limits")
 }
@@ -849,21 +997,34 @@ pub fn fetch() -> Vec<Row> {
 		.and_then(|bytes| serde_json::from_slice(&bytes).ok())
 		.unwrap_or_default();
 	let now = Timestamp::now().as_second();
-	let parts: Vec<_> = crate::clis::present()
+	let h = home();
+	let mut tasks: Vec<(String, &'static crate::clis::Cli, String, PathBuf)> = Vec::new();
+	for cli in crate::clis::present() {
+		for (acct, dir) in crate::clis::account_dirs(cli, &h, true) {
+			let service = if acct == "default" {
+				cli.name.to_string()
+			} else {
+				format!("{} ({acct})", cli.name)
+			};
+			tasks.push((service, cli, acct, dir));
+		}
+	}
+	let parts: Vec<_> = tasks
 		.into_iter()
-		.map(|cli| {
-			let kept = known.remove(cli.name);
+		.map(|(service, cli, acct, dir)| {
+			let kept = known.remove(&service);
 			std::thread::spawn(move || {
+				let extra = acct != "default";
 				let state = match (cli.plan, kept) {
 					(None, _) => Kept {
 						at: now,
-						rows: vec![row(cli.name, "limits", None, "this CLI reports no plan limits")],
+						rows: vec![row(&service, "limits", None, "this CLI reports no plan limits")],
 						..Default::default()
 					},
 					(_, Some(kept)) if now < kept.next => kept,
-					(Some((read, _)), kept) => settle(kept, read(), now),
+					(Some(_), kept) => settle(kept, read_account(cli.id, &dir, &service, extra), now),
 				};
-				(cli.name.to_string(), state)
+				(service, state)
 			})
 		})
 		.collect();

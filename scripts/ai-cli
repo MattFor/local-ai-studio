@@ -231,7 +231,7 @@ _ai_agent_program() {
 }
 
 _ai_agent() {
-    local name=${1:-} program
+    local name=${1:-} program acct='' base_name
     local -a names
     [ $# -gt 0 ] && shift
     if [ -z "$name" ]; then
@@ -243,7 +243,20 @@ _ai_agent() {
         name=$(_ai_pick agent "${names[@]}") || return
         [ -n "$name" ] || return 0
     fi
-    program=$(_ai_agent_program "$name") || {
+    if [ "$name" = deepseek ] || [ "$name" = ds ]; then
+        command -v dsclaude >/dev/null 2>&1 || {
+            printf 'dsclaude is not installed.\n' >&2
+            return 1
+        }
+        dsclaude "$@"
+        return
+    fi
+    base_name=$name
+    if [[ $name == *@* ]]; then
+        acct=${name#*@}
+        base_name=${name%%@*}
+    fi
+    program=$(_ai_agent_program "$base_name") || {
         printf 'Unknown agent: %s (ai agents picks from the installed ones)\n' "$name" >&2
         return 2
     }
@@ -251,6 +264,16 @@ _ai_agent() {
         printf '%s is not installed.\n' "$program" >&2
         return 1
     }
+    if command -v agent-accounts >/dev/null 2>&1; then
+        local ag=$base_name
+        case $ag in agent | cursor-agent | grok) ag=cursor ;; antigravity) ag=agy ;; esac
+        if [ -n "$acct" ]; then
+            agent-accounts exec "$ag" --account "$acct" -- "$program" "$@"
+        else
+            agent-accounts exec "$ag" --auto -- "$program" "$@"
+        fi
+        return
+    fi
     "$program" "$@"
 }
 

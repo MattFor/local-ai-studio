@@ -44,13 +44,17 @@ const LIST: &[(&str, Price)] = &[
 	("gemini-4-neon", [3.0, 0.15, 3.0, 3.0, 15.0]),
 	// docs.github.com, Copilot models and pricing
 	("mai-code-1.1-flash", [0.2, 0.02, 0.2, 0.2, 1.2]),
+	// api-docs.deepseek.com (peak list prices; off-peak is 50% lower)
+	("deepseek-flash", [0.3, 0.006, 0.3, 0.3, 1.2]),
+	("deepseek-v4-pro", [1.32, 0.044, 1.32, 1.32, 3.96]),
 ];
 
 /// Dollars per web search, which only Claude's API bills on its own.
 const SEARCH: f64 = 0.01;
 
-/// A model's name without the effort (`-xhigh`) or date (`-20251001`) some apps append.
+/// A model's name without the context suffix (`[1m]`), effort (`-xhigh`) or date (`-20251001`) some apps append.
 fn base(model: &str) -> &str {
+	let model = model.split('[').next().unwrap_or(model);
 	let Some((name, end)) = model.rsplit_once('-') else {
 		return model;
 	};

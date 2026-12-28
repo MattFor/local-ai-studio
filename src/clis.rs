@@ -269,13 +269,73 @@ pub fn installed() -> Vec<(&'static Cli, &'static str)> {
 	ALL.iter().filter_map(|c| Some((c, program(c)?))).collect()
 }
 
+/// Root folder of extra accounts (`$AGENT_ACCOUNTS_DIR`, else `$XDG_CONFIG_HOME/agent-accounts`).
+pub fn accounts_dir(home: &Path, local: bool) -> PathBuf {
+	if local && let Some(dir) = std::env::var_os("AGENT_ACCOUNTS_DIR").filter(|s| !s.is_empty()) {
+		return PathBuf::from(dir);
+	}
+	if local && let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+		return PathBuf::from(xdg).join("agent-accounts");
+	}
+	home.join(".config/agent-accounts")
+}
+
+/// Every account directory for `cli` as `(account_name, account_root_dir)`: `"default"` first, then extra accounts.
+pub fn account_dirs(cli: &Cli, home: &Path, local: bool) -> Vec<(String, PathBuf)> {
+	let default_dir = if cli.home.is_empty() {
+		PathBuf::new()
+	} else if local && !cli.home_var.is_empty() {
+		std::env::var_os(cli.home_var)
+			.filter(|s| !s.is_empty())
+			.map_or_else(|| home.join(cli.home), PathBuf::from)
+	} else if cli.id == "agy" {
+		if local && let Some(g) = std::env::var_os("ANTIGRAVITY_GEMINI_DIR").filter(|s| !s.is_empty()) {
+			PathBuf::from(g)
+		} else {
+			home.join(".gemini")
+		}
+	} else if cli.id == "cursor" {
+		if local && let Some(g) = std::env::var_os("GROK_HOME").filter(|s| !s.is_empty()) {
+			PathBuf::from(g)
+		} else {
+			home.join(".grok")
+		}
+	} else {
+		home.join(cli.home)
+	};
+	let mut out = vec![("default".to_string(), default_dir)];
+	if cli.id.is_empty() {
+		return out;
+	}
+	let extra_root = accounts_dir(home, local).join(cli.id);
+	let mut extras: Vec<(String, PathBuf)> = std::fs::read_dir(extra_root)
+		.into_iter()
+		.flatten()
+		.flatten()
+		.filter_map(|e| {
+			let name = e.file_name().to_string_lossy().into_owned();
+			if name.starts_with('.') || name == "default" || !e.path().is_dir() {
+				return None;
+			}
+			Some((name, e.path()))
+		})
+		.collect();
+	extras.sort_by(|a, b| a.0.cmp(&b.0));
+	out.extend(extras);
+	out
+}
+
 /// The CLIs used on this machine: installed, or with their folder in the home. The Studio popup starts from a
 /// keyboard shortcut without the shell's PATH (no nvm, so no Codex), so a folder counts too.
 pub fn present() -> Vec<&'static Cli> {
 	let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
 	ALL.iter()
 		.filter(|c| !c.id.is_empty())
-		.filter(|c| program(c).is_some() || (!c.home.is_empty() && home.join(c.home).is_dir()))
+		.filter(|c| {
+			program(c).is_some()
+				|| (!c.home.is_empty() && home.join(c.home).is_dir())
+				|| account_dirs(c, &home, true).len() > 1
+		})
 		.collect()
 }
 
