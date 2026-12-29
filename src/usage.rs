@@ -125,12 +125,26 @@ pub(crate) fn claude() -> Answer {
 	claude_at(&claude_config(), "Claude Code", false)
 }
 
+fn claude_provider(config: &Path) -> String {
+	if let Ok(text) = std::fs::read_to_string(config.join(".provider")) {
+		let p = text.trim();
+		if !p.is_empty() {
+			return p.to_string();
+		}
+	}
+	if let Some(name) = config.file_name().and_then(|s| s.to_str())
+		&& let Ok(text) = std::fs::read_to_string(crate::clis::accounts_dir(&home(), true).join("accounts.json"))
+		&& let Ok(v) = serde_json::from_str::<Value>(&text)
+		&& let Some(p) = v["agents"]["claude"]["accounts"][name]["provider"].as_str()
+		&& !p.is_empty()
+	{
+		return p.to_string();
+	}
+	String::new()
+}
+
 fn claude_at(config: &Path, service: &str, extra: bool) -> Answer {
-	let provider = std::fs::read_to_string(config.join(".provider"))
-		.unwrap_or_default()
-		.trim()
-		.to_string();
-	if provider == "deepseek" {
+	if claude_provider(config) == "deepseek" {
 		return deepseek_at(config, service);
 	}
 	let token = [config.join(".credentials.json"), config.join(".credentials")]
